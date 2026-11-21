@@ -24,6 +24,12 @@ Tu música se guarda en **~/Música/Puquichu** y tu biblioteca en **~/.local/sha
 
 ## ✨ Novedades de la 1.2
 
+- ⚡ **1.2.3 — Más rápida, más estable y barra superior unificada**:
+  - Se eliminó la barra superior separada y duplicada: ahora los controles de ventana (`−`, `□`, `×`) se integran de forma limpia dentro del panel principal, ganando más espacio vertical y claridad visual.
+  - Navegación entre páginas hasta **8× más rápida** (caché de biblioteca, iconos y fuentes, actualización perezosa de vistas e índices en SQLite) y arranque más ágil con carga diferida de `yt-dlp`.
+  - Búsqueda local instantánea e insensible a tildes, clasificador de géneros sin falsos positivos y caché de enlaces en línea.
+  - Correcciones en el motor de audio (pausa durante carga, retroceso en barra, respaldo de posición), MPRIS (`SetPosition`) y tarjetas de Explorar.
+
 - 🔈 **1.2.2 — Selector de salida de audio y mezclador del sistema**: elige en qué parlante suena desde el botón
   de parlante del reproductor o directamente desde el control de volumen del sistema (KDE/GNOME); Puquichu obedece
   al instante y mantiene el parlante elegido entre canciones. Si el parlante se desconecta, usa la salida del

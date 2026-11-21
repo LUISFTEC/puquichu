@@ -17,7 +17,7 @@ venv/bin/python3 app.py
 
 ---
 
-## Estado actual (versión 1.2.2)
+## Estado actual (versión 1.2.3)
 
 - ✅ **Linux (.deb)** publicado en Releases. GitHub Actions (`.github/workflows/instaladores.yml`) lo arma en Ubuntu 22.04,
   lo instala y lo prueba en Ubuntu 22.04 y 24.04 limpios, y lo publica al subir una etiqueta `v*`.

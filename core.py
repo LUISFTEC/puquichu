@@ -22,7 +22,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 APP_NAME = "Puquichu"
 APP_ID = "puquichu"
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 
 # =====================================================================
 # RUTAS: modo "código fuente" (portable) o modo "instalado"
