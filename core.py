@@ -7,9 +7,13 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
+import unicodedata
 import urllib.parse
 import urllib.request
 import zipfile
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -51,7 +55,7 @@ def _user_music_dir() -> Path:
     """Carpeta 'Música' del usuario (respeta el idioma del sistema en Linux: ~/Música)."""
     if sys.platform.startswith("linux"):
         try:
-            out = subprocess.run(["xdg-user-dir", "MUSIC"], capture_output=True, text=True, timeout=3).stdout.strip()
+            out = subprocess.run(["xdg-user-dir", "MUSIC"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3).stdout.strip()
             if out and Path(out) != Path.home():
                 return Path(out) / APP_NAME
         except Exception:
@@ -94,27 +98,45 @@ if _LEGACY_DB_PATH.exists() and not DB_PATH.exists():
     shutil.move(str(_LEGACY_DB_PATH), str(DB_PATH))
 
 # =====================================================================
-# MOTOR DE DESCARGAS (yt-dlp) — se puede actualizar sin reinstalar la app
+# MOTOR DE DESCARGAS (yt-dlp) — carga diferida para arranque rápido
 # =====================================================================
 YTDLP_OVERRIDE = DATA_DIR / "yt-dlp-actualizado.zip"
-if YTDLP_OVERRIDE.exists():
-    sys.path.insert(0, str(YTDLP_OVERRIDE))
-try:
-    import yt_dlp
-except Exception:
-    # La copia actualizada estaba dañada: se descarta y se usa la incluida
-    if str(YTDLP_OVERRIDE) in sys.path:
-        sys.path.remove(str(YTDLP_OVERRIDE))
-    YTDLP_OVERRIDE.unlink(missing_ok=True)
-    for mod in [m for m in sys.modules if m == "yt_dlp" or m.startswith("yt_dlp.")]:
-        del sys.modules[mod]
-    import yt_dlp
-
 YTDLP_LATEST_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+
+_YTDLP_MOD = None
+_YTDLP_LOCK = threading.Lock()
+
+
+def get_yt_dlp():
+    """Carga yt-dlp bajo demanda (ahorra ~180 ms al abrir la ventana)."""
+    global _YTDLP_MOD
+    if _YTDLP_MOD is not None:
+        return _YTDLP_MOD
+    with _YTDLP_LOCK:
+        if _YTDLP_MOD is not None:
+            return _YTDLP_MOD
+        if YTDLP_OVERRIDE.exists() and str(YTDLP_OVERRIDE) not in sys.path:
+            sys.path.insert(0, str(YTDLP_OVERRIDE))
+        try:
+            import yt_dlp as mod
+        except Exception:
+            # La copia actualizada estaba dañada: se descarta y se usa la incluida
+            if str(YTDLP_OVERRIDE) in sys.path:
+                sys.path.remove(str(YTDLP_OVERRIDE))
+            YTDLP_OVERRIDE.unlink(missing_ok=True)
+            for name in [m for m in sys.modules if m == "yt_dlp" or m.startswith("yt_dlp.")]:
+                del sys.modules[name]
+            import yt_dlp as mod
+        _YTDLP_MOD = mod
+        return mod
 
 
 def ytdlp_version() -> str:
-    return yt_dlp.version.__version__
+    return get_yt_dlp().version.__version__
+
+
+def ytdlp_loaded() -> bool:
+    return _YTDLP_MOD is not None
 
 
 def download_latest_ytdlp() -> str:
@@ -144,7 +166,6 @@ DEFAULT_SETTINGS = {
     "default_volume": 85,
     "season_theme": "auto",      # "auto" | "puquy" (lluvias, verde) | "ichu" (seca, dorado)
     "notifications": True,
-    "equalizer": -1,             # -1 = desactivado, o índice de preset de VLC
     "shuffle": False,
     "loop": False,
     "last_song_id": None,
@@ -218,7 +239,7 @@ GENRE_KEYWORDS = {
         "rauw alejandro", "nicky jam", "wisin", "yandel", "don omar", "plan b",
         "chencho", "arcangel", "farruko", "sech", "ryan castro", "blessd",
         "jhayco", "jhay cortez", "zion", "lennox", "tegom", "tego calderon",
-        "anuel", "young miko", "quevedo", "cris mj", " Mora ", "dalex", "justin quiles",
+        "anuel", "young miko", "quevedo", "cris mj", "mora", "dalex", "justin quiles",
     ],
     "Urbano / Trap": [
         "trap", "hip hop", "rap", "drill", "freestyle", "bizarrap", "bzrp",
@@ -261,20 +282,38 @@ GENRE_KEYWORDS = {
 }
 
 
-def detect_genre(title: str, artist: str = "", tags: list | None = None, categories: list | None = None) -> str:
-    haystack = " ".join(
-        [
-            title or "",
-            artist or "",
-            " ".join(tags or []),
-            " ".join(categories or []),
-        ]
-    ).lower()
+def _norm_text(text: str) -> str:
+    """Minúsculas sin tildes para búsquedas y clasificación de géneros."""
+    return "".join(c for c in unicodedata.normalize("NFD", (text or "").lower()) if unicodedata.category(c) != "Mn")
 
-    for genre, keywords in GENRE_KEYWORDS.items():
-        for kw in keywords:
-            if kw.lower() in haystack:
-                return genre
+
+# Una expresión regular precompilada por género con límites de palabra: evita falsos positivos
+# como 'semana' -> 'mana', 'terapia' -> 'rap' o 'cosecha' -> 'sech', y es mucho más rápida.
+_GENRE_PATTERNS: list[tuple[str, re.Pattern]] = [
+    (
+        genre,
+        re.compile(
+            r"(?<!\w)(?:" + "|".join(re.escape(_norm_text(kw.strip())) for kw in keywords if kw.strip()) + r")(?!\w)"
+        ),
+    )
+    for genre, keywords in GENRE_KEYWORDS.items()
+]
+
+
+def detect_genre(title: str, artist: str = "", tags: list | None = None, categories: list | None = None) -> str:
+    haystack = _norm_text(
+        " ".join(
+            [
+                title or "",
+                artist or "",
+                " ".join(tags or []),
+                " ".join(categories or []),
+            ]
+        )
+    )
+    for genre, pattern in _GENRE_PATTERNS:
+        if pattern.search(haystack):
+            return genre
     return "Otros"
 
 
@@ -342,12 +381,15 @@ def get_db():
     global _WAL_READY
     conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
-    if not _WAL_READY:
-        try:
+    try:
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-8000")
+        if not _WAL_READY:
             conn.execute("PRAGMA journal_mode=WAL")
             _WAL_READY = True
-        except sqlite3.DatabaseError:
-            pass
+    except sqlite3.DatabaseError:
+        pass
     try:
         yield conn
         conn.commit()
@@ -412,7 +454,15 @@ def init_and_migrate_db():
             "WHERE (source_id IS NULL OR source_id = '') AND thumbnail_path LIKE '%.jpg'"
         )
         conn.execute("UPDATE songs SET added_at = last_played WHERE added_at IS NULL")
-        conn.commit()
+        for idx_sql in (
+            "CREATE INDEX IF NOT EXISTS idx_songs_source_id ON songs(source_id)",
+            "CREATE INDEX IF NOT EXISTS idx_songs_file_path ON songs(file_path)",
+            "CREATE INDEX IF NOT EXISTS idx_songs_last_played ON songs(last_played DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_songs_play_count ON songs(play_count DESC, last_played DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_songs_genre ON songs(genre)",
+            "CREATE INDEX IF NOT EXISTS idx_songs_favorite ON songs(favorite)",
+        ):
+            conn.execute(idx_sql)
 
 
 def extract_artist_from_title(title: str, fallback: str = "YouTube Music") -> str:
@@ -469,16 +519,17 @@ def organize_and_classify_all_songs(settings: dict) -> int:
                     except Exception:
                         new_path = current_path
 
-            conn.execute(
-                """
-                UPDATE songs
-                SET artist = ?, genre = ?, file_path = ?
-                WHERE id = ?
-                """,
-                (artist, genre, str(new_path), song_id),
-            )
-        conn.commit()
-    remove_empty_dirs(base_dl)
+            if (artist, genre, str(new_path)) != (row["artist"], row["genre"], row["file_path"]):
+                conn.execute(
+                    """
+                    UPDATE songs
+                    SET artist = ?, genre = ?, file_path = ?
+                    WHERE id = ?
+                    """,
+                    (artist, genre, str(new_path), song_id),
+                )
+    if moved_count > 0:
+        remove_empty_dirs(base_dl)
     return moved_count
 
 
@@ -597,7 +648,7 @@ class SearchDownloadWorker(QThread):
 
             ydl_opts.update(audio_format_options(audio_fmt))
 
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            with get_yt_dlp().YoutubeDL(ydl_opts) as ydl:
                 if self.url:
                     video = ydl.extract_info(self.url, download=True)
                 else:
@@ -620,7 +671,8 @@ class SearchDownloadWorker(QThread):
 
                 # Detectar el archivo descargado en temp_dir
                 downloaded_file = None
-                candidates = [c for c in temp_dir.glob(f"{vid_id}.*") if c.suffix not in (".part", ".ytdl", ".jpg", ".webp")]
+                safe_vid = safe_id(vid_id)
+                candidates = [c for c in temp_dir.glob(f"{safe_vid}.*") if c.suffix not in (".part", ".ytdl", ".jpg", ".webp")]
                 if candidates:
                     downloaded_file = max(candidates, key=lambda c: c.stat().st_mtime)
                 if not downloaded_file:
@@ -717,24 +769,26 @@ class SearchDownloadWorker(QThread):
 # BÚSQUEDA CON VARIOS RESULTADOS (elige la versión correcta antes de descargar)
 # =====================================================================
 def search_local_songs(query: str, limit: int = 4) -> list[dict]:
-    like = f"%{query.strip()}%"
+    needle = _norm_text(query.strip())
+    if not needle:
+        return []
     with get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT * FROM songs
-            WHERE title LIKE ? OR artist LIKE ? OR search_term LIKE ?
-            ORDER BY play_count DESC LIMIT ?
-            """,
-            (like, like, like, limit),
-        ).fetchall()
-    return [dict(r) for r in rows if os.path.exists(r["file_path"])]
+        rows = conn.execute("SELECT * FROM songs ORDER BY play_count DESC, last_played DESC").fetchall()
+    hits: list[dict] = []
+    for r in rows:
+        hay = _norm_text(f"{r['title'] or ''} {r['artist'] or ''} {r['search_term'] or ''}")
+        if needle in hay and os.path.exists(r["file_path"]):
+            hits.append(dict(r))
+            if len(hits) >= limit:
+                break
+    return hits
 
 
-def _fetch_search_thumb(video_id: str) -> str:
+def _fetch_search_thumb(video_id: str, timeout: int = 6) -> str:
     SEARCH_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     vid = safe_id(video_id)
     dest = SEARCH_CACHE_DIR / f"{vid}.jpg"
-    if not dest.exists() and not download_file(f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg", dest):
+    if not dest.exists() and not download_file(f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg", dest, timeout=timeout):
         return ""
     return str(dest)
 
@@ -754,7 +808,7 @@ class YouTubeSearchWorker(QThread):
         local = search_local_songs(self.query)
         try:
             opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True, "socket_timeout": 20}
-            with yt_dlp.YoutubeDL(opts) as ydl:
+            with get_yt_dlp().YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(f"ytsearch{self.max_results}:{self.query}", download=False)
             entries = [e for e in (info or {}).get("entries") or [] if e and e.get("id")]
         except Exception as e:
@@ -769,7 +823,7 @@ class YouTubeSearchWorker(QThread):
                 for r in conn.execute("SELECT * FROM songs WHERE source_id != ''").fetchall()
             }
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(entries)))) as pool:
             thumbs = list(pool.map(_fetch_search_thumb, [e["id"] for e in entries]))
 
         results = []
@@ -819,8 +873,13 @@ def pick_best_video(entries: list[dict], query: str, target_duration: int = 0) -
     return best
 
 
+_STREAM_CACHE: OrderedDict[tuple[str, str], tuple[float, dict, str]] = OrderedDict()
+_STREAM_CACHE_LOCK = threading.Lock()
+_STREAM_CACHE_TTL = 20 * 60  # 20 min (los enlaces de YouTube duran ~6 h)
+
+
 class OnlinePlayWorker(QThread):
-    """Consigue el enlace de audio para reproducir en ~2 s, sin esperar a la descarga."""
+    """Consigue el enlace de audio para reproducir al instante, sin esperar a la descarga."""
 
     ready = pyqtSignal(int, dict, str)  # (token, item, stream_url)
     failed = pyqtSignal(int, str)
@@ -834,10 +893,11 @@ class OnlinePlayWorker(QThread):
     def run(self):
         try:
             item = self.item
+            ytdl = get_yt_dlp()
             base = {"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 20}
             if not item.get("id"):
                 query = item["query"]
-                with yt_dlp.YoutubeDL({**base, "extract_flat": "in_playlist"}) as ydl:
+                with ytdl.YoutubeDL({**base, "extract_flat": "in_playlist"}) as ydl:
                     info = ydl.extract_info(f"ytsearch6:{query}", download=False)
                 chosen = pick_best_video(info.get("entries") or [], query, int(item.get("duration") or 0))
                 if not chosen:
@@ -851,7 +911,19 @@ class OnlinePlayWorker(QThread):
                 )
                 if not item.get("duration"):
                     item["duration"] = int(chosen.get("duration") or 0)
-            with yt_dlp.YoutubeDL({**base, **audio_format_options(self.audio_fmt, for_stream=True)}) as ydl:
+
+            cache_key = (item["id"], self.audio_fmt)
+            now = time.monotonic()
+            with _STREAM_CACHE_LOCK:
+                cached = _STREAM_CACHE.get(cache_key)
+                if cached and now - cached[0] < _STREAM_CACHE_TTL:
+                    _STREAM_CACHE.move_to_end(cache_key)
+                    cached_meta, stream_url = cached[1], cached[2]
+                    merged = {**cached_meta, **item}
+                    self.ready.emit(self.token, merged, stream_url)
+                    return
+
+            with ytdl.YoutubeDL({**base, **audio_format_options(self.audio_fmt, for_stream=True)}) as ydl:
                 info = ydl.extract_info(item["url"], download=False)
             stream_url = info.get("url") or ""
             if not stream_url:
@@ -859,8 +931,12 @@ class OnlinePlayWorker(QThread):
                 return
             item.setdefault("title", info.get("title") or "")
             item["duration"] = int(info.get("duration") or item.get("duration") or 0)
-            if not item.get("thumb"):
-                item["thumb"] = _fetch_search_thumb(item["id"])
+            if not item.get("thumb") and not item.get("cover"):
+                item["thumb"] = _fetch_search_thumb(item["id"], timeout=3)
+            with _STREAM_CACHE_LOCK:
+                _STREAM_CACHE[cache_key] = (now, dict(item), stream_url)
+                while len(_STREAM_CACHE) > 64:
+                    _STREAM_CACHE.popitem(last=False)
             self.ready.emit(self.token, item, stream_url)
         except Exception as e:
             self.failed.emit(self.token, str(e))
@@ -938,9 +1014,7 @@ class ChartWorker(QThread):
 # TOP DE UN ARTISTA (Deezer: coincidencia exacta del nombre, el de más fans)
 # =====================================================================
 def _norm_name(text: str) -> str:
-    import unicodedata
-
-    return "".join(c for c in unicodedata.normalize("NFD", (text or "").lower()) if unicodedata.category(c) != "Mn").strip()
+    return _norm_text(text).strip()
 
 
 def _deezer_get(url: str):

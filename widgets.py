@@ -1,5 +1,6 @@
 """Puquichu — widgets personalizados dibujados a mano."""
 import html
+from functools import lru_cache
 
 from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPalette, QPen
@@ -47,6 +48,7 @@ ALIGN_LEFT = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 ALIGN_CENTER = int(Qt.AlignmentFlag.AlignCenter)
 
 
+@lru_cache(maxsize=64)
 def ui_font(px: int, weight=QFont.Weight.Normal) -> QFont:
     f = QFont(UI_FONT)
     f.setPixelSize(px)
@@ -54,8 +56,17 @@ def ui_font(px: int, weight=QFont.Weight.Normal) -> QFont:
     return f
 
 
+@lru_cache(maxsize=64)
+def ui_font_metrics(px: int, weight=QFont.Weight.Normal) -> QFontMetrics:
+    return QFontMetrics(ui_font(px, weight))
+
+
 def elide(text: str, font: QFont, width: int) -> str:
     return QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideRight, max(0, int(width)))
+
+
+def elide_px(text: str, px: int, weight, width: int) -> str:
+    return ui_font_metrics(px, weight).elidedText(text, Qt.TextElideMode.ElideRight, max(0, int(width)))
 
 
 # =====================================================================
@@ -151,8 +162,31 @@ class RootWidget(QWidget):
         super().mousePressEvent(e)
 
 
+class DragHeaderWidget(QWidget):
+    """Zona superior arrastrable (para mover o maximizar la ventana desde el encabezado lateral)."""
+
+    def __init__(self, window, parent=None):
+        super().__init__(parent)
+        self.win = window
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self.win.windowHandle():
+            self.win.windowHandle().startSystemMove()
+            return
+        super().mousePressEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            if self.win.isMaximized():
+                self.win.showNormal()
+            else:
+                self.win.showMaximized()
+            return
+        super().mouseDoubleClickEvent(e)
+
+
 class TitleBar(QWidget):
-    """Barra de título propia: arrastrar, doble clic para maximizar y botones de ventana."""
+    """Barra superior unificada dentro del panel principal: arrastrar, doble clic y controles de ventana."""
 
     def __init__(self, window, parent=None):
         super().__init__(parent)
@@ -160,16 +194,17 @@ class TitleBar(QWidget):
         self.setObjectName("TitleBar")
         self.setFixedHeight(40)
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(10, 0, 2, 0)
+        lay.setContentsMargins(32, 8, 14, 0)
         lay.setSpacing(4)
 
-        self.logo = QLabel()
-        self.logo.setPixmap(brand_logo(18))
-        lay.addWidget(self.logo)
-        lay.addSpacing(6)
-        self.title = plain(QLabel(APP_NAME))
-        self.title.setObjectName("TitleText")
-        lay.addWidget(self.title)
+        self.btn_back = QPushButton("  Volver")
+        self.btn_back.setObjectName("TopBackBtn")
+        self.btn_back.setIcon(make_icon("prev", C["text"], 14))
+        self.btn_back.setIconSize(QSize(14, 14))
+        self.btn_back.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_back.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_back.hide()
+        lay.addWidget(self.btn_back, alignment=Qt.AlignmentFlag.AlignVCenter)
         lay.addStretch()
 
         self.btn_min = self._win_btn("win_min", "Minimizar", self.win.showMinimized)
@@ -177,20 +212,21 @@ class TitleBar(QWidget):
         self.btn_close = self._win_btn("win_close", "Cerrar", self.win.close)
         self.btn_close.setObjectName("WinClose")
         for b in (self.btn_min, self.btn_max, self.btn_close):
-            lay.addWidget(b)
+            lay.addWidget(b, alignment=Qt.AlignmentFlag.AlignVCenter)
 
     def _win_btn(self, icon: str, tip: str, slot) -> QPushButton:
         b = QPushButton()
         b.setProperty("class", "WinBtn")
-        b.setIcon(make_icon(icon, C["muted"], 18))
-        b.setIconSize(QSize(18, 18))
+        b.setIcon(make_icon(icon, C["muted"], 16))
+        b.setIconSize(QSize(16, 16))
         b.setToolTip(tip)
         b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
         b.clicked.connect(slot)
         return b
 
     def set_subtitle(self, text: str):
-        self.title.setText(f"{APP_NAME}  ·  {text}" if text else APP_NAME)
+        self.win.setWindowTitle(f"{text} · {APP_NAME}" if text else APP_NAME)
 
     def toggle_max(self):
         if self.win.isMaximized():
@@ -200,11 +236,11 @@ class TitleBar(QWidget):
 
     def refresh_icons(self):
         maxed = self.win.isMaximized()
-        self.btn_max.setIcon(make_icon("win_restore" if maxed else "win_max", C["muted"], 18))
+        self.btn_back.setIcon(make_icon("prev", C["text"], 14))
+        self.btn_max.setIcon(make_icon("win_restore" if maxed else "win_max", C["muted"], 16))
         self.btn_max.setToolTip("Restaurar" if maxed else "Maximizar")
-        self.btn_min.setIcon(make_icon("win_min", C["muted"], 18))
-        self.btn_close.setIcon(make_icon("win_close", C["muted"], 18))
-        self.logo.setPixmap(brand_logo(18))
+        self.btn_min.setIcon(make_icon("win_min", C["muted"], 16))
+        self.btn_close.setIcon(make_icon("win_close", C["muted"], 16))
 
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton and self.win.windowHandle():
@@ -302,20 +338,29 @@ class Toast(QLabel):
         super().__init__(parent)
         self.setTextFormat(Qt.TextFormat.PlainText)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._style_key = None
         self.hide()
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.hide)
 
     def show_message(self, text: str, ms: int = 2400):
-        self.setStyleSheet(
-            f"background-color: {C['text']}; color: {C['bg']}; font-weight: 700; font-size: 13px;"
-            "padding: 10px 18px; border-radius: 18px;"
-        )
+        style_key = (C["text"], C["bg"])
+        if style_key != self._style_key:
+            self._style_key = style_key
+            self.setStyleSheet(
+                f"background-color: {C['text']}; color: {C['bg']}; font-weight: 700; font-size: 13px;"
+                "padding: 10px 18px; border-radius: 18px;"
+            )
+        parent = self.parentWidget()
+        max_w = max(180, parent.width() - 40) if parent else 600
+        self.setMaximumWidth(max_w)
         self.setText(text)
         self.adjustSize()
-        parent = self.parentWidget()
-        self.move((parent.width() - self.width()) // 2, parent.height() - self.height() - 24)
+        if parent:
+            x = max(16, (parent.width() - self.width()) // 2)
+            y = max(16, parent.height() - self.height() - 24)
+            self.move(x, y)
         self.raise_()
         self.show()
         self._timer.start(ms)
@@ -576,14 +621,12 @@ class SongCard(QWidget):
             p.drawEllipse(QRectF(cx, cy, d, d))
             p.drawPixmap(cx + 12, cy + 12, make_icon_pixmap("play", C["on_accent"], 20))
         tw = self.width() - 24
-        f = ui_font(13, QFont.Weight.Bold)
-        p.setFont(f)
+        p.setFont(ui_font(13, QFont.Weight.Bold))
         p.setPen(QColor(C["text"]))
-        p.drawText(12, self.ART + 34, elide(display_title(self.song["title"], self.song.get("artist", "")), f, tw))
-        f = ui_font(12)
-        p.setFont(f)
+        p.drawText(12, self.ART + 34, elide_px(display_title(self.song["title"], self.song.get("artist", "")), 13, QFont.Weight.Bold, tw))
+        p.setFont(ui_font(12))
         p.setPen(QColor(C["muted"]))
-        p.drawText(12, self.ART + 54, elide(self.song.get("artist") or "Artista desconocido", f, tw))
+        p.drawText(12, self.ART + 54, elide_px(self.song.get("artist") or "Artista desconocido", 12, QFont.Weight.Normal, tw))
 
 
 class ChartCard(QWidget):
@@ -632,9 +675,8 @@ class ChartCard(QWidget):
         p.drawPixmap(12, 12, cached_artwork("Otros", self.track.get("cover", ""), self.ART, 10))
 
         # Puesto en el ranking
-        f = ui_font(13, QFont.Weight.Black)
-        p.setFont(f)
-        badge = QRectF(18, 18, max(28, QFontMetrics(f).horizontalAdvance(str(self.rank)) + 14), 24)
+        p.setFont(ui_font(13, QFont.Weight.Black))
+        badge = QRectF(18, 18, max(28, ui_font_metrics(13, QFont.Weight.Black).horizontalAdvance(str(self.rank)) + 14), 24)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(0, 0, 0, 170))
         p.drawRoundedRect(badge, 12, 12)
@@ -661,14 +703,12 @@ class ChartCard(QWidget):
                 p.drawPixmap(cx + 12, cy + 12, make_icon_pixmap("play", C["on_accent"], 20))
 
         tw = self.width() - 24
-        f = ui_font(13, QFont.Weight.Bold)
-        p.setFont(f)
+        p.setFont(ui_font(13, QFont.Weight.Bold))
         p.setPen(QColor(C["text"]))
-        p.drawText(12, self.ART + 34, elide(self.track["title"], f, tw))
-        f = ui_font(12)
-        p.setFont(f)
+        p.drawText(12, self.ART + 34, elide_px(self.track["title"], 13, QFont.Weight.Bold, tw))
+        p.setFont(ui_font(12))
         p.setPen(QColor(C["muted"]))
-        p.drawText(12, self.ART + 54, elide(self.track["artist"], f, tw))
+        p.drawText(12, self.ART + 54, elide_px(self.track["artist"], 12, QFont.Weight.Normal, tw))
 
 
 class ResultRow(QWidget):
@@ -834,18 +874,27 @@ class LibraryTable(QTableWidget):
         self.playing_id = None
         self.setMouseTracking(True)
 
+    def _update_row(self, row: int):
+        if 0 <= row < self.rowCount():
+            y = self.rowViewportPosition(row)
+            h = self.rowHeight(row)
+            self.viewport().update(0, y, self.viewport().width(), h)
+
     def mouseMoveEvent(self, e):
         row = self.rowAt(int(e.position().y()))
         if row != self.hover_row:
+            old = self.hover_row
             self.hover_row = row
-            self.viewport().update()
+            self._update_row(old)
+            self._update_row(row)
         col = self.columnAt(int(e.position().x()))
         self.viewport().setCursor(Qt.CursorShape.PointingHandCursor if col == self.COL_FAV and row >= 0 else Qt.CursorShape.ArrowCursor)
         super().mouseMoveEvent(e)
 
     def leaveEvent(self, e):
+        old = self.hover_row
         self.hover_row = -1
-        self.viewport().update()
+        self._update_row(old)
         super().leaveEvent(e)
 
     def resizeEvent(self, e):
@@ -905,20 +954,17 @@ class LibraryDelegate(QStyledItemDelegate):
             p.drawPixmap(r.left() + 6, r.top() + (r.height() - art) // 2, cached_artwork(genre, song.get("thumbnail_path", ""), art, 7))
             tx = r.left() + art + 20
             tw = r.right() - tx - 10
-            f = ui_font(14, QFont.Weight.DemiBold)
-            p.setFont(f)
+            p.setFont(ui_font(14, QFont.Weight.DemiBold))
             p.setPen(QColor(C["accent_hi"] if playing else C["text"]))
-            p.drawText(QRect(tx, r.top() + 8, tw, 22), ALIGN_LEFT, elide(display_title(song["title"], song.get("artist", "")), f, tw))
-            f = ui_font(12)
-            p.setFont(f)
+            p.drawText(QRect(tx, r.top() + 8, tw, 22), ALIGN_LEFT, elide_px(display_title(song["title"], song.get("artist", "")), 14, QFont.Weight.DemiBold, tw))
+            p.setFont(ui_font(12))
             p.setPen(QColor(C["muted"]))
-            p.drawText(QRect(tx, r.top() + 30, tw, 18), ALIGN_LEFT, elide(song.get("artist") or "Artista desconocido", f, tw))
+            p.drawText(QRect(tx, r.top() + 30, tw, 18), ALIGN_LEFT, elide_px(song.get("artist") or "Artista desconocido", 12, QFont.Weight.Normal, tw))
         elif col == 2:
             genre = song.get("genre") or "Otros"
             c1, _ = GENRE_COLORS.get(genre, (C["accent"], C["accent_press"]))
-            f = ui_font(11, QFont.Weight.Bold)
-            p.setFont(f)
-            fm = QFontMetrics(f)
+            p.setFont(ui_font(11, QFont.Weight.Bold))
+            fm = ui_font_metrics(11, QFont.Weight.Bold)
             pw = min(fm.horizontalAdvance(genre) + 22, r.width() - 8)
             pill = QRectF(r.left() + 4, r.top() + (r.height() - 24) / 2, pw, 24)
             fill = QColor(c1)

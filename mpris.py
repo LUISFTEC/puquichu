@@ -115,8 +115,16 @@ class _PlayerAdaptor(QDBusAbstractAdaptor):
 
     @pyqtSlot(QDBusObjectPath, "qlonglong")
     def SetPosition(self, _track, position_us):
-        if self.app.current_song:
-            self.app.player.set_time(max(0, int(position_us) // 1000))
+        if not self.app.current_song:
+            return
+        pos_ms = max(0, int(position_us) // 1000)
+        if not self.app.media_loaded:
+            self.app.resume_ms = pos_ms
+            self.app.toggle_play_pause()
+        else:
+            self.app.player.set_time(pos_ms)
+        if self.app.mpris:
+            self.app.mpris.seeked(pos_ms)
 
     @pyqtSlot(str)
     def OpenUri(self, _uri):

@@ -6,6 +6,7 @@ La paleta nace del campo de la sierra:
 """
 import os
 import re
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 
@@ -456,7 +457,18 @@ def draw_icon(p: QPainter, name: str, color: QColor):
         poly((17, 7), (7, 17))
 
 
+_ICON_PIXMAP_CACHE: dict[tuple[str, int, int], QPixmap] = {}
+_ICON_CACHE: dict[tuple[str, int, int], QIcon] = {}
+_LOGO_CACHE: dict[int, QPixmap] = {}
+_UI_ASSET_CACHE: dict[tuple[str, str, str, int], str] = {}
+
+
 def make_icon_pixmap(name: str, color, size: int = 20) -> QPixmap:
+    qcolor = QColor(color)
+    key = (name, qcolor.rgba(), int(size))
+    cached = _ICON_PIXMAP_CACHE.get(key)
+    if cached is not None:
+        return cached
     dpr = 2
     pm = QPixmap(int(size * dpr), int(size * dpr))
     pm.fill(Qt.GlobalColor.transparent)
@@ -464,20 +476,36 @@ def make_icon_pixmap(name: str, color, size: int = 20) -> QPixmap:
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
     p.scale(size * dpr / 24.0, size * dpr / 24.0)
-    draw_icon(p, name, QColor(color))
+    draw_icon(p, name, qcolor)
     p.end()
     pm.setDevicePixelRatio(dpr)
+    if len(_ICON_PIXMAP_CACHE) > 512:
+        _ICON_PIXMAP_CACHE.clear()
+    _ICON_PIXMAP_CACHE[key] = pm
     return pm
 
 
 def make_icon(name: str, color=None, size: int = 20) -> QIcon:
-    return QIcon(make_icon_pixmap(name, color or C["text"], size))
+    qcolor = QColor(color or C["text"])
+    key = (name, qcolor.rgba(), int(size))
+    cached = _ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
+    icon = QIcon(make_icon_pixmap(name, qcolor, size))
+    if len(_ICON_CACHE) > 512:
+        _ICON_CACHE.clear()
+    _ICON_CACHE[key] = icon
+    return icon
 
 
 # =====================================================================
 # LOGO DE PUQUICHU (brote verde + pasto dorado: las dos estaciones)
 # =====================================================================
 def brand_logo(size: int) -> QPixmap:
+    key = int(size)
+    cached = _LOGO_CACHE.get(key)
+    if cached is not None:
+        return cached
     dpr = 2
     px = size * dpr
     pm = QPixmap(px, px)
@@ -490,17 +518,18 @@ def brand_logo(size: int) -> QPixmap:
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(grad)
     p.drawRoundedRect(QRectF(0, 0, px, px), px * 0.28, px * 0.28)
-    icon = make_icon_pixmap("sprout", "#10170a", int(size * 0.66))
+    icon = QPixmap(make_icon_pixmap("sprout", "#10170a", int(size * 0.66)))
     icon.setDevicePixelRatio(1)
     p.drawPixmap((px - icon.width()) // 2, (px - icon.height()) // 2 + int(px * 0.02), icon)
     p.end()
     pm.setDevicePixelRatio(dpr)
+    _LOGO_CACHE[key] = pm
     return pm
 
 
 def save_brand_icon(path: Path, size: int = 256):
     path.parent.mkdir(parents=True, exist_ok=True)
-    pm = brand_logo(size // 2)
+    pm = QPixmap(brand_logo(size // 2))
     pm.setDevicePixelRatio(1)
     pm.save(str(path))
 
@@ -545,7 +574,7 @@ def create_artwork_pixmap(title: str, genre: str, thumb_path: str = "", size: in
             painter.setPen(QPen(QColor(255, 255, 255, 26 + i * 8), max(1.0, px * 0.008)))
             d = px * frac
             painter.drawEllipse(QRectF((px - d) / 2, (px - d) / 2, d, d))
-        note = make_icon_pixmap("music", QColor(255, 255, 255, 235), max(10, int(size * 0.32)))
+        note = QPixmap(make_icon_pixmap("music", QColor(255, 255, 255, 235), max(10, int(size * 0.32))))
         note.setDevicePixelRatio(1)
         painter.drawPixmap((px - note.width()) // 2, (px - note.height()) // 2, note)
 
@@ -576,26 +605,35 @@ def create_wide_thumb(thumb_path: str, w: int, h: int, radius: int = 8) -> QPixm
     return pm
 
 
-_ART_CACHE: dict = {}
-_COLOR_CACHE: dict = {}
+_ART_CACHE: OrderedDict = OrderedDict()
+_COLOR_CACHE: OrderedDict = OrderedDict()
+_ART_CACHE_MAX = 256
 
 
 def cached_artwork(genre: str, thumb: str, size: int, radius: int) -> QPixmap:
     key = (genre or "Otros", thumb or "", size, radius)
-    if key not in _ART_CACHE:
-        _ART_CACHE[key] = create_artwork_pixmap("", genre, thumb or "", size, radius)
-    return _ART_CACHE[key]
+    cached = _ART_CACHE.get(key)
+    if cached is not None:
+        _ART_CACHE.move_to_end(key)
+        return cached
+    pm = create_artwork_pixmap("", genre, thumb or "", size, radius)
+    _ART_CACHE[key] = pm
+    if len(_ART_CACHE) > _ART_CACHE_MAX:
+        _ART_CACHE.popitem(last=False)
+    return pm
 
 
 def dominant_color(thumb_path: str, genre: str) -> QColor:
     key = (thumb_path or "", genre or "")
-    if key in _COLOR_CACHE:
-        return QColor(_COLOR_CACHE[key])
+    cached = _COLOR_CACHE.get(key)
+    if cached is not None:
+        _COLOR_CACHE.move_to_end(key)
+        return QColor(cached)
     color = QColor(GENRE_COLORS.get(genre, (C["accent"], C["accent_press"]))[0])
     if thumb_path and os.path.exists(thumb_path):
         img = QImage(thumb_path)
         if not img.isNull():
-            small = img.scaled(24, 24, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            small = img.scaled(12, 12, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.FastTransformation)
             r = g = b = w = 0.0
             for x in range(small.width()):
                 for y in range(small.height()):
@@ -611,18 +649,27 @@ def dominant_color(thumb_path: str, genre: str) -> QColor:
                 h, s, v, _a = avg.getHsvF()
                 color = QColor.fromHsvF(max(h, 0.0), min(1.0, s * 1.15 + 0.05), min(0.72, max(0.42, v)))
     _COLOR_CACHE[key] = QColor(color)
+    if len(_COLOR_CACHE) > _ART_CACHE_MAX:
+        _COLOR_CACHE.popitem(last=False)
     return color
 
 
 def _ui_asset(name: str, icon_name: str, color: str, size: int = 16) -> str:
     """PNG temporal para la hoja de estilos (flechas de los combos)."""
+    key = (name, icon_name, color, size)
+    cached = _UI_ASSET_CACHE.get(key)
+    if cached and os.path.exists(cached):
+        return cached
     folder = CACHE_DIR / "ui"
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / f"{name}.png"
-    pm = make_icon_pixmap(icon_name, color, size)
-    pm.setDevicePixelRatio(1)
-    pm.save(str(target))
-    return target.as_posix()
+    if not target.exists():
+        pm = QPixmap(make_icon_pixmap(icon_name, color, size))
+        pm.setDevicePixelRatio(1)
+        pm.save(str(target))
+    path_str = target.as_posix()
+    _UI_ASSET_CACHE[key] = path_str
+    return path_str
 
 
 # =====================================================================
@@ -644,12 +691,16 @@ QToolTip {
     border-radius: 6px; padding: 6px 8px;
 }
 
-/* BARRA DE TÍTULO PROPIA */
+/* BARRA SUPERIOR UNIFICADA (integrada dentro del panel principal) */
 QWidget#TitleBar { background: transparent; }
-QLabel#TitleText { color: @dim; font-size: 12px; font-weight: 600; }
+QPushButton#TopBackBtn {
+    background-color: @elev; color: @text; font-weight: 700; font-size: 12px;
+    border-radius: 14px; padding: 5px 12px; border: 1px solid @border;
+}
+QPushButton#TopBackBtn:hover { background-color: @hover; border-color: #3a4032; }
 QPushButton.WinBtn {
     background: transparent; border: none; border-radius: 8px;
-    min-width: 40px; max-width: 40px; min-height: 30px; max-height: 30px;
+    min-width: 34px; max-width: 34px; min-height: 28px; max-height: 28px;
 }
 QPushButton.WinBtn:hover { background-color: @elev; }
 QPushButton#WinClose:hover { background-color: #c42b1c; }

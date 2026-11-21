@@ -8,6 +8,7 @@ La interfaz imita la de python-vlc (play, pause, get_time, audio_set_volume…)
 para que el resto de la app cambie lo mínimo.
 """
 import os
+import shutil
 import subprocess
 import sys
 
@@ -18,6 +19,8 @@ if sys.platform.startswith("linux"):
 
 from PyQt6.QtCore import QObject, QTimer, QUrl, pyqtSignal
 from PyQt6.QtMultimedia import QAudio, QAudioOutput, QMediaDevices, QMediaPlayer
+
+_PACTL = shutil.which("pactl") if sys.platform.startswith("linux") else None
 
 
 class AudioEngine(QObject):
@@ -69,11 +72,15 @@ class AudioEngine(QObject):
         Status = QMediaPlayer.MediaStatus
         lid = self._load_id
         if status in (Status.LoadedMedia, Status.BufferedMedia) and self._pending_start:
-            start, self._pending_start = self._pending_start, 0
             if self._player.isSeekable():
+                start, self._pending_start = self._pending_start, 0
                 self._player.setPosition(start)
-            if self._autoplay:
-                self._player.play()
+                if self._autoplay:
+                    self._player.play()
+            elif status == Status.BufferedMedia:
+                self._pending_start = 0
+                if self._autoplay:
+                    self._player.play()
         elif status == Status.EndOfMedia:
             # Se avisa en el siguiente ciclo: cargar otra canción dentro de esta señal bloquea a Qt
             QTimer.singleShot(0, lambda: self.ended.emit() if lid == self._load_id else None)
@@ -124,7 +131,9 @@ class AudioEngine(QObject):
 
     def sync_external_move(self):
         """Si el usuario movió Puquichu de parlante desde el mezclador del sistema, respetarlo."""
-        if not sys.platform.startswith("linux") or not self.has_media():
+        if not _PACTL or not self.has_media():
+            return
+        if self._player.playbackState() == QMediaPlayer.PlaybackState.StoppedState:
             return
         sink = self._current_pulse_sink()
         if not sink or sink == self.device_id(self._output.device()):
@@ -138,9 +147,11 @@ class AudioEngine(QObject):
 
     @staticmethod
     def _current_pulse_sink() -> str:
+        if not _PACTL:
+            return ""
         env = {**os.environ, "LC_ALL": "C"}
         try:
-            si = subprocess.check_output(["pactl", "list", "sink-inputs"], env=env, text=True, timeout=0.4)
+            si = subprocess.check_output([_PACTL, "list", "sink-inputs"], env=env, stdin=subprocess.DEVNULL, text=True, timeout=0.35)
             pid_line = f'application.process.id = "{os.getpid()}"'
             sink_idx = None
             for block in si.split("Sink Input #")[1:]:
@@ -152,7 +163,7 @@ class AudioEngine(QObject):
                             break
             if not sink_idx:
                 return ""
-            sinks = subprocess.check_output(["pactl", "list", "sinks", "short"], env=env, text=True, timeout=0.4)
+            sinks = subprocess.check_output([_PACTL, "list", "sinks", "short"], env=env, stdin=subprocess.DEVNULL, text=True, timeout=0.35)
             for line in sinks.splitlines():
                 parts = line.split("\t")
                 if len(parts) >= 2 and parts[0].strip() == sink_idx:
@@ -163,14 +174,17 @@ class AudioEngine(QObject):
 
     # ---------------------------------------------------- interfaz tipo VLC
     def play(self):
+        self._autoplay = True
         self._player.play()
 
     def pause(self):
+        self._autoplay = False
         self._player.pause()
 
     def stop(self):
         self._load_id += 1
         self._pending_start = 0
+        self._autoplay = False
         self._last_pos = 0
         self._player.stop()
 
@@ -178,7 +192,8 @@ class AudioEngine(QObject):
         return self._player.source().scheme() in ("http", "https")
 
     def last_position(self) -> int:
-        return max(int(self._player.position()), self._last_pos)
+        pos = int(self._player.position())
+        return pos if pos > 0 else self._last_pos
 
     def is_playing(self) -> bool:
         return self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
@@ -196,12 +211,16 @@ class AudioEngine(QObject):
         return int(self._player.duration())
 
     def set_time(self, ms: int):
-        self._player.setPosition(max(0, int(ms)))
+        target = max(0, int(ms))
+        self._last_pos = target
+        self._player.setPosition(target)
 
     def set_position(self, fraction: float):
         length = self._player.duration()
         if length > 0:
-            self._player.setPosition(int(max(0.0, min(1.0, fraction)) * length))
+            target = int(max(0.0, min(1.0, fraction)) * length)
+            self._last_pos = target
+            self._player.setPosition(target)
 
     def audio_set_volume(self, volume: int):
         """Volumen 0-100 con curva perceptual (como un control de volumen real)."""

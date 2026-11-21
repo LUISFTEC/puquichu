@@ -51,6 +51,8 @@ from core import (
     ASSETS_DIR,
     DATA_DIR,
     download_latest_ytdlp,
+    get_yt_dlp,
+    ytdlp_loaded,
     ytdlp_version,
     BASE_DIR,
     DEEZER_SOURCES,
@@ -70,6 +72,7 @@ from core import (
     load_settings,
     organize_and_classify_all_songs,
     save_settings,
+    search_local_songs,
 )
 from player import AudioEngine
 
@@ -87,6 +90,7 @@ from theme import (
     apply_season,
     brand_logo,
     build_qss,
+    cached_artwork,
     create_artwork_pixmap,
     display_title,
     dominant_color,
@@ -102,6 +106,7 @@ from widgets import (
     ROLE_SONG,
     ChartCard,
     ClickSlider,
+    DragHeaderWidget,
     EditSongDialog,
     ElidedLabel,
     GenreTile,
@@ -162,8 +167,6 @@ class PuquichuApp(QMainWindow):
         super().__init__()
         self.settings = load_settings()
         init_and_migrate_db()
-        clean_interrupted_downloads(self.settings)
-        organize_and_classify_all_songs(self.settings)
 
         self.season = resolve_season(self.settings.get("season_theme", "auto"))
         apply_season(self.season)
@@ -180,7 +183,6 @@ class PuquichuApp(QMainWindow):
         self.setMinimumSize(1080, 700)
         self.setStyleSheet(build_qss())
 
-        # Motor de audio VLC nativo
         # Motor de audio (QtMultimedia): limpio también con parlantes Bluetooth
         self.player = AudioEngine(self, preferred_device=self.settings.get("audio_device", ""))
         self.player.audio_set_volume(int(self.settings.get("default_volume", 85)))
@@ -190,6 +192,12 @@ class PuquichuApp(QMainWindow):
         # Estado de reproducción
         self.current_song: dict | None = None
         self.playlist_queue: list[dict] = []   # lo que se ve en la tabla de la biblioteca
+        self._all_songs_cache: list[dict] | None = None
+        self._data_version = 1
+        self._page_versions: dict[int, int] = {}
+        self._sidebar_version = -1
+        self._last_cur_txt = ""
+        self._last_tot_txt = ""
         # Cola de reproducción: se "congela" al elegir una canción y se recorre en orden
         # aunque la tabla se reordene. Cada entrada: {"kind": "local", "id": …} o {"kind": "online", "item": {…}}
         self.context: list[dict] = []
@@ -214,7 +222,6 @@ class PuquichuApp(QMainWindow):
         self.current_job: dict | None = None
         self.download_queue: list[dict] = []
         self.search_worker: YouTubeSearchWorker | None = None
-        self._old_search_workers: list = []
         self.result_rows: dict[str, ResultRow] = {}
         self.explore_rows: dict[str, ResultRow] = {}
         self.artist_rows: dict[str, ResultRow] = {}
@@ -246,8 +253,34 @@ class PuquichuApp(QMainWindow):
         self.timer.timeout.connect(self._update_playback_tick)
         self.timer.start()
 
-        self.refresh_all_views()
         self._restore_session()
+        self.refresh_all_views(force=True)
+        # Tareas diferidas tras abrir la ventana: limpieza de temporales y precarga de yt-dlp en segundo plano
+        QTimer.singleShot(1200, self._background_warmup)
+
+    def _background_warmup(self):
+        settings_copy = dict(self.settings)
+
+        class _Warmup(QThread):
+            ready = pyqtSignal(str)
+
+            def run(self):
+                try:
+                    clean_interrupted_downloads(settings_copy)
+                except Exception:
+                    pass
+                try:
+                    self.ready.emit(ytdlp_version())
+                except Exception:
+                    pass
+
+        worker = _Warmup()
+        worker.ready.connect(self._set_ytdlp_version_label)
+        self._start_worker(worker)
+
+    def _set_ytdlp_version_label(self, ver: str):
+        if hasattr(self, "ytdlp_title_lbl") and ver:
+            self.ytdlp_title_lbl.setText(f"Motor de descargas (yt-dlp {ver})")
 
     # =================================================================
     # CONSTRUCCIÓN DE LA INTERFAZ
@@ -256,11 +289,8 @@ class PuquichuApp(QMainWindow):
         self.root = RootWidget()
         self.setCentralWidget(self.root)
         self.root_layout = QVBoxLayout(self.root)
-        self.root_layout.setContentsMargins(RootWidget.EDGE, 0, RootWidget.EDGE, RootWidget.EDGE)
+        self.root_layout.setContentsMargins(RootWidget.EDGE, RootWidget.EDGE, RootWidget.EDGE, RootWidget.EDGE)
         self.root_layout.setSpacing(0)
-
-        self.titlebar = TitleBar(self)
-        self.root_layout.addWidget(self.titlebar)
 
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
@@ -271,6 +301,13 @@ class PuquichuApp(QMainWindow):
         self.main_panel.setObjectName("MainPanel")
         mp = QVBoxLayout(self.main_panel)
         mp.setContentsMargins(0, 0, 0, 0)
+        mp.setSpacing(0)
+
+        # Barra superior unificada dentro del panel principal (sin caja separada arriba)
+        self.titlebar = TitleBar(self)
+        self.titlebar.btn_back.clicked.connect(self._song_page_back)
+        mp.addWidget(self.titlebar)
+
         self.pages = QStackedWidget()
         self.page_home = self._create_home_page()
         self.page_library = self._create_library_page()
@@ -279,7 +316,7 @@ class PuquichuApp(QMainWindow):
         self.page_song = self._create_song_page()
         for page in (self.page_home, self.page_library, self.page_settings, self.page_explore, self.page_song):
             self.pages.addWidget(page)
-        mp.addWidget(self.pages)
+        mp.addWidget(self.pages, stretch=1)
         body.addWidget(self.main_panel, stretch=1)
 
         self.root_layout.addLayout(body, stretch=1)
@@ -312,7 +349,8 @@ class PuquichuApp(QMainWindow):
         vbox.setContentsMargins(14, 18, 14, 14)
         vbox.setSpacing(4)
 
-        brand = QHBoxLayout()
+        brand_host = DragHeaderWidget(self)
+        brand = QHBoxLayout(brand_host)
         brand.setContentsMargins(8, 0, 0, 0)
         brand.setSpacing(12)
         self.brand_logo_lbl = QLabel()
@@ -325,7 +363,7 @@ class PuquichuApp(QMainWindow):
         names.addWidget(self.brand_season_lbl)
         brand.addLayout(names)
         brand.addStretch()
-        vbox.addLayout(brand)
+        vbox.addWidget(brand_host)
         vbox.addSpacing(18)
 
         self.nav_buttons: dict[str, QPushButton] = {}
@@ -403,7 +441,7 @@ class PuquichuApp(QMainWindow):
         return sidebar
 
     # ----------------------------- Páginas -----------------------------
-    def _scroll_page(self, margins=(32, 26, 32, 28), spacing=22):
+    def _scroll_page(self, margins=(32, 4, 32, 28), spacing=22):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -515,7 +553,7 @@ class PuquichuApp(QMainWindow):
         hero.setSpacing(28)
         self.hero_artwork = QLabel()
         self.hero_artwork.setFixedSize(196, 196)
-        self.hero_artwork.setPixmap(create_artwork_pixmap("", "Otros", "", 196, 14))
+        self.hero_artwork.setPixmap(cached_artwork("Otros", "", 196, 14))
         shadow = QGraphicsDropShadowEffect(self.hero_artwork)
         shadow.setBlurRadius(48)
         shadow.setOffset(0, 14)
@@ -615,7 +653,7 @@ class PuquichuApp(QMainWindow):
     def _create_library_page(self) -> QWidget:
         page = QWidget()
         vbox = QVBoxLayout(page)
-        vbox.setContentsMargins(32, 26, 32, 16)
+        vbox.setContentsMargins(32, 4, 32, 16)
         vbox.setSpacing(16)
 
         hdr = QHBoxLayout()
@@ -695,6 +733,7 @@ class PuquichuApp(QMainWindow):
         t.setHorizontalHeaderLabels(LibraryTable.COLS)
         t.setItemDelegate(LibraryDelegate(t))
         t.verticalHeader().setVisible(False)
+        t.verticalHeader().setDefaultSectionSize(60)
         t.setShowGrid(False)
         t.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         t.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -928,13 +967,13 @@ class PuquichuApp(QMainWindow):
         self.ytdlp_btn.setIcon(make_icon("refresh", C["text"], 16))
         self.ytdlp_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.ytdlp_btn.clicked.connect(self.update_ytdlp)
-        lay.addLayout(
-            self._settings_row(
-                f"Motor de descargas (yt-dlp {ytdlp_version()})",
-                "YouTube cambia seguido; si las descargas empiezan a fallar, actualízalo.",
-                self.ytdlp_btn,
-            )
+        ytdlp_row = self._settings_row(
+            f"Motor de descargas (yt-dlp {ytdlp_version()})" if ytdlp_loaded() else "Motor de descargas (yt-dlp)",
+            "YouTube cambia seguido; si las descargas empiezan a fallar, actualízalo.",
+            self.ytdlp_btn,
         )
+        self.ytdlp_title_lbl = ytdlp_row.itemAt(0).layout().itemAt(0).widget()
+        lay.addLayout(ytdlp_row)
         b = QPushButton("Revisar")
         b.setProperty("class", "SecondaryBtn")
         b.setIcon(make_icon("search", C["text"], 16))
@@ -995,7 +1034,7 @@ class PuquichuApp(QMainWindow):
         lr.setSpacing(14)
         self.footer_art = QLabel()
         self.footer_art.setFixedSize(58, 58)
-        self.footer_art.setPixmap(create_artwork_pixmap("", "Otros", "", 58, 8))
+        self.footer_art.setPixmap(cached_artwork("Otros", "", 58, 8))
         lr.addWidget(self.footer_art)
         meta = QVBoxLayout()
         meta.setSpacing(2)
@@ -1052,6 +1091,7 @@ class PuquichuApp(QMainWindow):
         self.seek_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.seek_slider.setCursor(Qt.CursorShape.PointingHandCursor)
         self.seek_slider.sliderPressed.connect(lambda: setattr(self, "is_seeking", True))
+        self.seek_slider.sliderMoved.connect(self._on_seek_moved)
         self.seek_slider.sliderReleased.connect(self._on_seek_released)
         seek.addWidget(self.seek_slider, stretch=1)
         self.lbl_time_tot = self._label("0:00", "Time")
@@ -1110,8 +1150,16 @@ class PuquichuApp(QMainWindow):
             self._apply_now_playing_visuals(self.current_song)
         else:
             self.hero_card.set_color(QColor(C["accent_mid"]))
-        self.refresh_all_views()
+        self.refresh_all_views(force=True)
         self.update()
+
+    @staticmethod
+    def _set_active_prop(btn: QPushButton, active: bool):
+        want = "true" if active else "false"
+        if btn.property("active") != want:
+            btn.setProperty("active", want)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
 
     def _refresh_visual_state(self):
         """Iconos que dependen del estado (activo/inactivo) o del color de la estación."""
@@ -1131,14 +1179,12 @@ class PuquichuApp(QMainWindow):
         self._set_play_icon(self.player.is_playing())
         self._set_mute_icon()
         self._refresh_fav_buttons()
+        cur_season = self.settings.get("season_theme", "auto")
         for key, btn in self.season_buttons.items():
-            btn.setProperty("active", "true" if key == self.settings.get("season_theme", "auto") else "false")
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+            self._set_active_prop(btn, key == cur_season)
+        cur_mode = self.settings.get("listen_mode", "save")
         for key, btn in self.listen_buttons.items():
-            btn.setProperty("active", "true" if key == self.settings.get("listen_mode", "save") else "false")
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+            self._set_active_prop(btn, key == cur_mode)
         cur = self.current_song
         self.hero_save_btn.setVisible(bool(cur and cur.get("stream") and not self._is_saving(cur.get("source_id"))))
         self._update_nav_active()
@@ -1163,33 +1209,57 @@ class PuquichuApp(QMainWindow):
 
     def _update_nav_active(self):
         page = self.pages.currentIndex()
+        self.titlebar.btn_back.setVisible(page == 4)
         active = {0: "home", 2: "settings", 3: "explore", 4: ""}.get(page, "favorites" if self.selected_genre_filter == FAV_FILTER else "library")
         for key, btn in self.nav_buttons.items():
-            btn.setProperty("active", "true" if key == active else "false")
-            btn.setIcon(make_icon(self.nav_icons[key], C["text"] if key == active else C["muted"], 22))
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+            is_act = key == active
+            self._set_active_prop(btn, is_act)
+            btn.setIcon(make_icon(self.nav_icons[key], C["text"] if is_act else C["muted"], 22))
 
     def changeEvent(self, e):
         if e.type() == e.Type.WindowStateChange and hasattr(self, "root_layout"):
             m = 0 if self.isMaximized() else RootWidget.EDGE
-            self.root_layout.setContentsMargins(m, 0, m, m)
+            self.root_layout.setContentsMargins(m, m, m, m)
             self.titlebar.refresh_icons()
         super().changeEvent(e)
 
     # =================================================================
-    # NAVEGACIÓN Y VISTAS
+    # NAVEGACIÓN Y VISTAS (actualización perezosa para cambios instantáneos)
     # =================================================================
+    def _invalidate_data(self):
+        self._data_version += 1
+        self._all_songs_cache = None
+
+    def _get_all_songs(self) -> list[dict]:
+        if self._all_songs_cache is None:
+            with get_db() as conn:
+                self._all_songs_cache = [dict(r) for r in conn.execute("SELECT * FROM songs")]
+        return self._all_songs_cache
+
     def switch_page(self, idx: int):
         self.pages.setCurrentIndex(idx)
-        self.refresh_all_views()
+        self._sync_visible_page()
+        self._update_nav_active()
 
-    def refresh_all_views(self):
-        self.refresh_sidebar_top10()
-        self.refresh_home_header()
-        self.refresh_recent_row()
-        self.refresh_genre_summary_cards()
-        self.refresh_library_table()
+    def _sync_visible_page(self):
+        idx = self.pages.currentIndex()
+        if self._page_versions.get(idx) == self._data_version:
+            return
+        if idx == 0:
+            self.refresh_home_header()
+            self.refresh_recent_row()
+            self.refresh_genre_summary_cards()
+        elif idx == 1:
+            self.refresh_library_table()
+        self._page_versions[idx] = self._data_version
+
+    def refresh_all_views(self, force: bool = True):
+        if force:
+            self._invalidate_data()
+        if self._sidebar_version != self._data_version:
+            self.refresh_sidebar_top10()
+            self._sidebar_version = self._data_version
+        self._sync_visible_page()
         dl_dir = self.settings.get("download_dir", "")
         self.sidebar_storage_lbl.setText(dl_dir.replace(str(Path.home()), "~"))
         self.sidebar_mode_lbl.setText("Subcarpetas por género" if self.settings.get("organize_by_genre", True) else "Carpeta única")
@@ -1198,23 +1268,22 @@ class PuquichuApp(QMainWindow):
     def refresh_home_header(self):
         hour = datetime.now().hour
         self.greeting_lbl.setText("Buenos días" if hour < 12 else "Buenas tardes" if hour < 19 else "Buenas noches")
-        with get_db() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN duration > 0 THEN duration END), 0) AS secs, "
-                "COUNT(DISTINCT genre) AS g, COALESCE(SUM(play_count), 0) AS plays, "
-                "COALESCE(SUM(favorite), 0) AS favs FROM songs"
-            ).fetchone()
-        n = row["n"]
+        songs = self._get_all_songs()
+        n = len(songs)
         if not n:
             self.home_stats_lbl.setText("Tu biblioteca está vacía — busca tu primera canción para empezar.")
             return
-        parts = [plural(n, "canción", "canciones"), plural(row["g"], "género", "géneros")]
-        if row["secs"]:
-            h, m = divmod(int(row["secs"]) // 60, 60)
+        genres = {s.get("genre") or "Otros" for s in songs}
+        secs = sum(int(s.get("duration") or 0) for s in songs if (s.get("duration") or 0) > 0)
+        plays = sum(int(s.get("play_count") or 0) for s in songs)
+        favs = sum(1 for s in songs if s.get("favorite"))
+        parts = [plural(n, "canción", "canciones"), plural(len(genres), "género", "géneros")]
+        if secs:
+            h, m = divmod(secs // 60, 60)
             parts.append(f"{h} h {m} min de música" if h else f"{m} min de música")
-        if row["favs"]:
-            parts.append(plural(row["favs"], "favorita", "favoritas"))
-        parts.append(plural(row["plays"], "reproducción", "reproducciones"))
+        if favs:
+            parts.append(plural(favs, "favorita", "favoritas"))
+        parts.append(plural(plays, "reproducción", "reproducciones"))
         self.home_stats_lbl.setText("  ·  ".join(parts))
 
     @staticmethod
@@ -1229,12 +1298,11 @@ class PuquichuApp(QMainWindow):
 
     def refresh_recent_row(self):
         self._clear_layout(self.recent_row)
-        with get_db() as conn:
-            rows = conn.execute("SELECT * FROM songs ORDER BY last_played DESC LIMIT 12").fetchall()
+        rows = sorted(self._get_all_songs(), key=lambda s: s.get("last_played") or "", reverse=True)[:12]
         if not rows:
             self.recent_row.addWidget(self._label("Aquí aparecerá lo último que escuches.", "Muted"))
-        for row in rows:
-            card = SongCard(dict(row))
+        for song in rows:
+            card = SongCard(song)
             card.clicked.connect(lambda sid, row=self.recent_row: self._play_song_card_row(row, sid))
             card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             card.customContextMenuRequested.connect(lambda pos, c=card: self.show_song_menu(c.song["id"], c.mapToGlobal(pos)))
@@ -1242,24 +1310,32 @@ class PuquichuApp(QMainWindow):
         self.recent_row.addStretch()
 
     def refresh_sidebar_top10(self):
-        self.sidebar_top_list.clear()
-        with get_db() as conn:
-            rows = conn.execute("SELECT * FROM songs ORDER BY play_count DESC, last_played DESC LIMIT 10").fetchall()
-        playing_id = self.current_song["id"] if self.current_song else None
-        for row in rows:
-            song = dict(row)
-            item = QListWidgetItem()
-            item.setData(Qt.ItemDataRole.UserRole, song["id"])
-            item.setData(ROLE_SONG, song)
-            item.setData(ROLE_PLAYING, song["id"] == playing_id)
-            item.setToolTip(song["title"])
-            self.sidebar_top_list.addItem(item)
-        self.sidebar_empty_lbl.setVisible(not rows)
+        self.sidebar_top_list.setUpdatesEnabled(False)
+        try:
+            self.sidebar_top_list.clear()
+            rows = sorted(
+                self._get_all_songs(),
+                key=lambda s: (int(s.get("play_count") or 0), s.get("last_played") or ""),
+                reverse=True,
+            )[:10]
+            playing_id = self.current_song["id"] if self.current_song else None
+            for song in rows:
+                item = QListWidgetItem()
+                item.setData(Qt.ItemDataRole.UserRole, song["id"])
+                item.setData(ROLE_SONG, song)
+                item.setData(ROLE_PLAYING, song["id"] == playing_id)
+                item.setToolTip(song["title"])
+                self.sidebar_top_list.addItem(item)
+            self.sidebar_empty_lbl.setVisible(not rows)
+        finally:
+            self.sidebar_top_list.setUpdatesEnabled(True)
 
     def refresh_genre_summary_cards(self):
         self._clear_layout(self.genre_cards_grid)
-        with get_db() as conn:
-            counts = {r["genre"]: r["cnt"] for r in conn.execute("SELECT genre, COUNT(*) AS cnt FROM songs GROUP BY genre")}
+        counts: dict[str, int] = {}
+        for s in self._get_all_songs():
+            g = s.get("genre") or "Otros"
+            counts[g] = counts.get(g, 0) + 1
         ordered = sorted(GENRES_LIST, key=lambda g: (-counts.get(g, 0), GENRES_LIST.index(g)))
         for idx, g in enumerate(ordered[:8]):
             tile = GenreTile(g, counts.get(g, 0))
@@ -1273,55 +1349,60 @@ class PuquichuApp(QMainWindow):
     def set_library_genre_filter(self, genre: str):
         self.selected_genre_filter = genre
         for key, chip in self.genre_chip_buttons.items():
-            chip.setProperty("active", "true" if key == genre else "false")
-            chip.style().unpolish(chip)
-            chip.style().polish(chip)
+            self._set_active_prop(chip, key == genre)
         self.refresh_library_table()
+        self._page_versions[1] = self._data_version
         self._update_nav_active()
 
     def refresh_library_table(self):
         search_txt = self.lib_filter_input.text().strip().lower()
-        order = {
-            0: "play_count DESC, last_played DESC",
-            1: "last_played DESC",
-            2: "COALESCE(added_at, last_played) DESC, id DESC",
-            3: "genre ASC, play_count DESC",
-            4: "title COLLATE NOCASE ASC",
-        }[self.lib_sort_combo.currentIndex()]
-        with get_db() as conn:
-            rows = [dict(r) for r in conn.execute(f"SELECT * FROM songs ORDER BY {order}")]
+        sort_idx = self.lib_sort_combo.currentIndex()
+        rows = list(self._get_all_songs())
+        if sort_idx == 0:
+            rows.sort(key=lambda s: (int(s.get("play_count") or 0), s.get("last_played") or ""), reverse=True)
+        elif sort_idx == 1:
+            rows.sort(key=lambda s: s.get("last_played") or "", reverse=True)
+        elif sort_idx == 2:
+            rows.sort(key=lambda s: (s.get("added_at") or s.get("last_played") or "", int(s.get("id") or 0)), reverse=True)
+        elif sort_idx == 3:
+            rows.sort(key=lambda s: ((s.get("genre") or "Otros").lower(), -int(s.get("play_count") or 0)))
+        else:
+            rows.sort(key=lambda s: (s.get("title") or "").lower())
 
         flt = self.selected_genre_filter
         filtered = []
+        counts: dict[str, int] = {}
         for s in rows:
+            g = s.get("genre") or "Otros"
+            counts[g] = counts.get(g, 0) + 1
             if flt == FAV_FILTER and not s.get("favorite"):
                 continue
-            if flt not in ("Todos", FAV_FILTER) and s.get("genre") != flt:
+            if flt not in ("Todos", FAV_FILTER) and g != flt:
                 continue
-            if search_txt and search_txt not in f"{s['title']} {s.get('artist', '')} {s.get('genre', '')}".lower():
+            if search_txt and search_txt not in f"{s['title']} {s.get('artist', '')} {g}".lower():
                 continue
             filtered.append(s)
 
         self.playlist_queue = filtered
         t = self.library_table
-        t.playing_id = self.current_song["id"] if self.current_song else None
-        t.setRowCount(len(filtered))
-        for i, song in enumerate(filtered):
-            num = QTableWidgetItem()
-            num.setData(Qt.ItemDataRole.UserRole, song["id"])
-            num.setData(ROLE_SONG, song)
-            t.setItem(i, 0, num)
-            title = QTableWidgetItem()
-            title.setToolTip(f"{song['title']}\n{song['file_path']}")
-            t.setItem(i, 1, title)
-            fav = QTableWidgetItem()
-            fav.setToolTip("Quitar de favoritas" if song.get("favorite") else "Me gusta")
-            t.setItem(i, LibraryTable.COL_FAV, fav)
-            t.setRowHeight(i, 60)
+        t.setUpdatesEnabled(False)
+        try:
+            t.playing_id = self.current_song["id"] if self.current_song else None
+            t.setRowCount(len(filtered))
+            for i, song in enumerate(filtered):
+                num = QTableWidgetItem()
+                num.setData(Qt.ItemDataRole.UserRole, song["id"])
+                num.setData(ROLE_SONG, song)
+                t.setItem(i, 0, num)
+                title = QTableWidgetItem()
+                title.setToolTip(f"{song['title']}\n{song['file_path']}")
+                t.setItem(i, 1, title)
+                fav = QTableWidgetItem()
+                fav.setToolTip("Quitar de favoritas" if song.get("favorite") else "Me gusta")
+                t.setItem(i, LibraryTable.COL_FAV, fav)
+        finally:
+            t.setUpdatesEnabled(True)
 
-        counts: dict[str, int] = {}
-        for s in rows:
-            counts[s.get("genre") or "Otros"] = counts.get(s.get("genre") or "Otros", 0) + 1
         for key, chip in self.genre_chip_buttons.items():
             chip.setVisible(key in ("Todos", FAV_FILTER) or key == flt or counts.get(key, 0) > 0)
         self.lib_play_btn.setIcon(make_icon("play", C["on_accent"], 20))
@@ -1366,14 +1447,23 @@ class PuquichuApp(QMainWindow):
         self._clear_layout(self.results_box)
         self.result_rows.clear()
         self.results_title.setText(f"Resultados para «{query}»")
-        self.results_hint.setText("Buscando en tu biblioteca y en YouTube…")
+        # Mostrar coincidencias locales al instante mientras YouTube responde
+        local_now = search_local_songs(query)
+        if local_now:
+            self.results_hint.setText("En tu biblioteca al instante · buscando más versiones en YouTube…")
+            self._results_section("EN TU BIBLIOTECA")
+            for song in local_now:
+                row = ResultRow(song, "local")
+                row.activated.connect(self._on_result_activated)
+                self.results_box.addWidget(row)
+        else:
+            self.results_hint.setText("Buscando en tu biblioteca y en YouTube…")
         self.results_panel.show()
-        if self.search_worker and self.search_worker.isRunning():
-            self._old_search_workers.append(self.search_worker)
-        self.search_worker = YouTubeSearchWorker(query)
-        self.search_worker.results_ready.connect(self._on_search_results)
-        self.search_worker.failed.connect(self._on_search_failed)
-        self.search_worker.start()
+        worker = YouTubeSearchWorker(query)
+        self.search_worker = worker
+        worker.results_ready.connect(self._on_search_results)
+        worker.failed.connect(self._on_search_failed)
+        self._start_worker(worker)
 
     def close_results(self):
         self.results_panel.hide()
@@ -1386,7 +1476,6 @@ class PuquichuApp(QMainWindow):
         self.results_box.addWidget(lbl)
 
     def _on_search_results(self, query: str, local: list, youtube: list):
-        self._old_search_workers = [w for w in self._old_search_workers if w.isRunning()]
         if query != self._last_query or self.results_panel.isHidden():
             return
         self._clear_layout(self.results_box)
@@ -1470,11 +1559,12 @@ class PuquichuApp(QMainWindow):
             return
         job = self.download_queue.pop(0)
         self.current_job = job
-        self.worker = SearchDownloadWorker(job["title"], self.settings, url=job["url"], video_id=job["id"])
+        self.worker = SearchDownloadWorker(job["title"], dict(self.settings), url=job["url"], video_id=job["id"])
         self.worker.progress.connect(self._on_download_progress)
         self.worker.completed.connect(lambda song, dl, j=job: self._on_download_completed(song, dl, j))
         self.worker.failed.connect(lambda err, j=job: self._on_download_failed(err, j))
         self.worker.finished.connect(self._on_worker_finished)
+        self.worker.finished.connect(self.worker.deleteLater)
         self.worker.start()
         self._set_row_state(job["id"], "Guardando…")
         self.status_progress.setRange(0, 0)
@@ -1508,6 +1598,10 @@ class PuquichuApp(QMainWindow):
                 conn.execute("UPDATE songs SET favorite = 1 WHERE id = ?", (song["id"],))
                 conn.commit()
         saved = self._song_by_id(song["id"]) or song
+        # Actualizar entradas en línea de la cola actual para que pasen a ser locales sin internet
+        for idx, entry in enumerate(self.context):
+            if entry.get("kind") == "online" and entry.get("item", {}).get("id") == job["id"]:
+                self.context[idx] = {"kind": "local", "id": saved["id"]}
         for r in self._rows_for(job["id"]):
             r.data["local_song"] = saved
             r.set_state("En tu biblioteca")
@@ -1527,6 +1621,7 @@ class PuquichuApp(QMainWindow):
             self.toast.show_message(f"Guardada: {display_title(saved['title'], saved.get('artist', ''))}")
             self.desktop_notify("Guardada en tu biblioteca", display_title(saved["title"], saved.get("artist", "")), saved.get("thumbnail_path", ""))
         self.refresh_all_views()
+        self._mark_chart_cards()
 
     def _on_download_failed(self, err: str, job: dict):
         self._set_row_state(job["id"], "")
@@ -1557,7 +1652,12 @@ class PuquichuApp(QMainWindow):
 
     def _start_worker(self, worker):
         self._workers.add(worker)
-        worker.finished.connect(lambda w=worker: self._workers.discard(w))
+
+        def _cleanup(w=worker):
+            self._workers.discard(w)
+            w.deleteLater()
+
+        worker.finished.connect(_cleanup)
         worker.start()
 
     def play_online(self, item: dict, done_cb=None, quiet: bool = False):
@@ -1664,13 +1764,6 @@ class PuquichuApp(QMainWindow):
     def _create_song_page(self) -> QWidget:
         scroll, vbox = self._scroll_page()
         self.song_scroll = scroll
-        back = QPushButton("  Volver")
-        back.setProperty("class", "GhostBtn")
-        back.setIcon(make_icon("prev", C["muted"], 14))
-        back.setCursor(Qt.CursorShape.PointingHandCursor)
-        back.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        back.clicked.connect(self._song_page_back)
-        vbox.addWidget(back, alignment=Qt.AlignmentFlag.AlignLeft)
 
         self.sp_hero = HeroCard()
         self.sp_hero.setMinimumHeight(300)
@@ -1812,7 +1905,7 @@ class PuquichuApp(QMainWindow):
         title = display_title(song["title"], artist)
         is_stream = bool(song.get("stream"))
         self.sp_hero.set_color(dominant_color(thumb, genre))
-        self.sp_art.setPixmap(create_artwork_pixmap(title, genre, thumb, 236, 16))
+        self.sp_art.setPixmap(cached_artwork(genre, thumb, 236, 16))
         playing_this = self._is_current(song)
         self.sp_kicker.setText("SONANDO AHORA" if playing_this else "CANCIÓN")
         self.sp_title.setText(title)
@@ -1980,7 +2073,7 @@ class PuquichuApp(QMainWindow):
                 self._fill_song_page(fresh)
         elif self._is_current(song):
             self.toggle_current_favorite()
-            song["favorite"] = 1
+            song["favorite"] = int(bool(self.current_song and self.current_song.get("favorite")))
             self._refresh_song_page_buttons()
 
     def _song_page_action(self, action: str):
@@ -2081,8 +2174,7 @@ class PuquichuApp(QMainWindow):
         self._start_worker(worker)
 
     def _library_keys(self) -> list[tuple[str, str]]:
-        with get_db() as conn:
-            return [((r["title"] or "").lower(), (r["artist"] or "").lower()) for r in conn.execute("SELECT title, artist FROM songs")]
+        return [((s.get("title") or "").lower(), (s.get("artist") or "").lower()) for s in self._get_all_songs()]
 
     def _match_library(self, track: dict, keys=None) -> bool:
         t = track["title"].lower().split(" (")[0].strip()
@@ -2091,6 +2183,19 @@ class PuquichuApp(QMainWindow):
             if t and t in title and (a in artist or a in title):
                 return True
         return False
+
+    def _mark_chart_cards(self):
+        if not self.charts_loaded:
+            return
+        keys = self._library_keys()
+        for row in self.chart_rows.values():
+            for i in range(row.count()):
+                card = row.itemAt(i).widget()
+                if isinstance(card, ChartCard):
+                    want = self._match_library(card.track, keys)
+                    if card.in_library != want:
+                        card.in_library = want
+                        card.update()
 
     def _on_chart_ready(self, kind: str, tracks: list):
         row = self.chart_rows[kind]
@@ -2120,18 +2225,24 @@ class PuquichuApp(QMainWindow):
         row = card.parentWidget().layout() if card.parentWidget() else None
         cards = [row.itemAt(i).widget() for i in range(row.count())] if row else [card]
         cards = [c for c in cards if isinstance(c, ChartCard)]
-        with get_db() as conn:
-            library = [dict(r) for r in conn.execute("SELECT id, title, artist, file_path FROM songs")]
+        library = self._get_all_songs()
         entries = [self._chart_entry(c.track, library) if c.in_library else
                    {"kind": "online", "item": {"query": c.track["query"], "title": c.track["title"], "artist": c.track["artist"],
                                                "duration": c.track["duration"], "cover": c.track.get("cover", "")}}
                    for c in cards]
         pos = cards.index(card) if card in cards else 0
+        done_cb = None
         if entries[pos]["kind"] == "online":
             card.set_loading(True)
-            entries[pos]["item"]["_done"] = True
-            self._chart_loading_card = card
-        self.play_from(entries, pos)
+
+            def _clear_loading(c=card):
+                try:
+                    c.set_loading(False)
+                except RuntimeError:
+                    pass
+
+            done_cb = _clear_loading
+        self.play_from(entries, pos, done_cb=done_cb)
 
     def load_explore_genre(self, label: str):
         query = dict(EXPLORE_GENRES)[label]
@@ -2250,7 +2361,7 @@ class PuquichuApp(QMainWindow):
         title = display_title(song["title"], artist)
         plays = song.get("play_count", 0)
         self.hero_card.set_color(dominant_color(thumb, genre))
-        self.hero_artwork.setPixmap(create_artwork_pixmap(title, genre, thumb, 196, 14))
+        self.hero_artwork.setPixmap(cached_artwork(genre, thumb, 196, 14))
         self.hero_kicker.setText("CONTINUAR ESCUCHANDO" if resumed else "SONANDO AHORA")
         self.hero_title.setText(title)
         self.hero_title.setToolTip(song["title"])
@@ -2264,8 +2375,8 @@ class PuquichuApp(QMainWindow):
             self.hero_meta.setText("Sonando desde internet · guardándose en tu biblioteca…" if saving else "Sonando desde internet · no se guarda (modo solo en línea)")
         else:
             self.hero_genre_badge.setText(f"{genre}  ·  {plural(plays, 'escucha', 'escuchas')}")
-            self.hero_meta.setText(song["file_path"].replace(str(Path.home()), "~"))
-        self.footer_art.setPixmap(create_artwork_pixmap(title, genre, thumb, 58, 8))
+            self.hero_meta.setText((song.get("file_path") or "").replace(str(Path.home()), "~"))
+        self.footer_art.setPixmap(cached_artwork(genre, thumb, 58, 8))
         self.footer_title.setText(title)
         self.footer_sub.setText(f"{artist}  ·  {genre}")
         self.titlebar.set_subtitle(f"{title} — {artist}")
@@ -2280,20 +2391,22 @@ class PuquichuApp(QMainWindow):
         self.current_song = None
         self.media_loaded = False
         self.hero_card.set_color(QColor(C["accent_mid"]))
-        self.hero_artwork.setPixmap(create_artwork_pixmap("", "Otros", "", 196, 14))
+        self.hero_artwork.setPixmap(cached_artwork("Otros", "", 196, 14))
         self.hero_kicker.setText("BIENVENIDO")
         self.hero_title.setText("Tu música, en tu escritorio")
         self.hero_artist.setText("Busca una canción arriba o elige una de tu biblioteca")
         self.hero_genre_badge.setText("Género automático")
         self.hero_source_badge.setText("100% local")
         self.hero_meta.setText("")
-        self.footer_art.setPixmap(create_artwork_pixmap("", "Otros", "", 58, 8))
+        self.footer_art.setPixmap(cached_artwork("Otros", "", 58, 8))
         self.footer_title.setText("Nada sonando")
         self.footer_sub.setText("Elige una canción para empezar")
         self.titlebar.set_subtitle("")
         self.btn_play_pause.setEnabled(False)
         self.seek_slider.setEnabled(False)
         self.seek_slider.setValue(0)
+        self._last_cur_txt = "0:00"
+        self._last_tot_txt = "0:00"
         self.lbl_time_cur.setText("0:00")
         self.lbl_time_tot.setText("0:00")
         self.settings["last_song_id"] = None
@@ -2303,8 +2416,13 @@ class PuquichuApp(QMainWindow):
 
     def toggle_play_pause(self):
         if not self.current_song:
-            if self.playlist_queue:
-                self.play_from([{"kind": "local", "id": s["id"]} for s in self.playlist_queue], 0)
+            source = self.playlist_queue or sorted(
+                self._get_all_songs(),
+                key=lambda s: (int(s.get("play_count") or 0), s.get("last_played") or ""),
+                reverse=True,
+            )
+            if source:
+                self.play_from([{"kind": "local", "id": s["id"]} for s in source], 0)
             return
         if not self.media_loaded:
             # Continuar la sesión anterior: empieza directo en el segundo guardado
@@ -2335,32 +2453,37 @@ class PuquichuApp(QMainWindow):
                 self.mpris.seeked(target)
 
     # ----------------------------- Cola de reproducción -----------------------------
-    def play_from(self, entries: list[dict], pos: int):
+    def play_from(self, entries: list[dict], pos: int, done_cb=None):
         """Reproduce la entrada 'pos' y recuerda la lista completa para seguir en orden."""
         if not entries:
+            if done_cb:
+                done_cb()
             return
         self.context = list(entries)
         self.context_pos = max(0, min(pos, len(entries) - 1))
         self._ctx_recent = [self.context_pos]
         self._auto_skips = 0
-        self._play_entry(self.context[self.context_pos])
+        self._play_entry(self.context[self.context_pos], done_cb=done_cb)
 
-    def _play_entry(self, entry: dict, record_history: bool = True, quiet: bool = False) -> bool:
+    def _play_entry(self, entry: dict, record_history: bool = True, quiet: bool = False, done_cb=None) -> bool:
         if entry["kind"] == "local":
+            if done_cb:
+                done_cb()
             return self.play_song_by_id(entry["id"], record_history=record_history, quiet=quiet)
         item = dict(entry["item"])
-        done = None
-        if item.pop("_done", False) and getattr(self, "_chart_loading_card", None) is not None:
-            card = self._chart_loading_card
-            done = lambda c=card: c.set_loading(False)  # noqa: E731
-        self.play_online(item, done_cb=done, quiet=quiet)
+        self.play_online(item, done_cb=done_cb, quiet=quiet)
         return True
 
     def _ensure_context(self):
         """Si no hay cola (p. ej. tras abrir la app), usa la biblioteca en el orden visible."""
         if self.context:
             return
-        self.context = [{"kind": "local", "id": s["id"]} for s in self.playlist_queue]
+        source = self.playlist_queue or sorted(
+            self._get_all_songs(),
+            key=lambda s: (int(s.get("play_count") or 0), s.get("last_played") or ""),
+            reverse=True,
+        )
+        self.context = [{"kind": "local", "id": s["id"]} for s in source]
         cur = self.current_song.get("id") if self.current_song else None
         self.context_pos = next((i for i, e in enumerate(self.context) if e.get("id") == cur), -1)
 
@@ -2481,14 +2604,25 @@ class PuquichuApp(QMainWindow):
         length = length if length > 0 else int(self.current_song.get("duration") or 0) * 1000
         return self._fmt_ms(int(value / 1000 * length)) if length > 0 else ""
 
+    def _on_seek_moved(self, value: int):
+        txt = self._seek_hover_text(value)
+        if txt:
+            self._last_cur_txt = txt
+            self.lbl_time_cur.setText(txt)
+
     def _on_seek_released(self):
         if self.current_song:
+            val = self.seek_slider.value()
+            txt = self._seek_hover_text(val)
+            if txt:
+                self._last_cur_txt = txt
+                self.lbl_time_cur.setText(txt)
             if not self.media_loaded:
                 length = int(self.current_song.get("duration") or 0) * 1000
-                self.resume_ms = int(self.seek_slider.value() / 1000.0 * length)
+                self.resume_ms = int(val / 1000.0 * length)
                 self.toggle_play_pause()
             else:
-                self.player.set_position(self.seek_slider.value() / 1000.0)
+                self.player.set_position(val / 1000.0)
                 if self.mpris:
                     QTimer.singleShot(100, lambda: self.mpris.seeked(max(0, self.player.get_time())))
         self.is_seeking = False
@@ -2512,11 +2646,19 @@ class PuquichuApp(QMainWindow):
                 self.current_song["duration"] = secs
                 with get_db() as conn:
                     conn.execute("UPDATE songs SET duration = ? WHERE id = ?", (secs, self.current_song["id"]))
-                    conn.commit()
-            self.lbl_time_cur.setText(self._fmt_ms(cur_ms))
-            self.lbl_time_tot.setText(self._fmt_ms(length_ms))
+                self._invalidate_data()
             if not self.is_seeking:
-                self.seek_slider.setValue(max(0, min(1000, int(cur_ms / length_ms * 1000))))
+                cur_txt = self._fmt_ms(cur_ms)
+                if cur_txt != self._last_cur_txt:
+                    self._last_cur_txt = cur_txt
+                    self.lbl_time_cur.setText(cur_txt)
+                val = max(0, min(1000, int(cur_ms / length_ms * 1000)))
+                if val != self.seek_slider.value():
+                    self.seek_slider.setValue(val)
+            tot_txt = self._fmt_ms(length_ms)
+            if tot_txt != self._last_tot_txt:
+                self._last_tot_txt = tot_txt
+                self.lbl_time_tot.setText(tot_txt)
 
         status = self.mpris_status()
         if status != self._last_status:
@@ -2655,18 +2797,24 @@ class PuquichuApp(QMainWindow):
         if cur.get("id"):
             self.toggle_favorite(cur["id"])
             return
-        # Canción en línea: se guarda en la biblioteca y queda como favorita
-        cur["favorite"] = 1
-        self._save_current_stream(favorite=True)
-        self.toast.show_message("♥ Se guardará en tu biblioteca y en Favoritas")
+        # Canción en línea: alterna favorita y la guarda en la biblioteca si se marca
+        new_fav = 0 if cur.get("favorite") else 1
+        cur["favorite"] = new_fav
+        if new_fav:
+            self._save_current_stream(favorite=True)
+            self.toast.show_message("♥ Se guardará en tu biblioteca y en Favoritas")
+        else:
+            for j in [self.current_job, *self.download_queue]:
+                if j and j["id"] == cur.get("source_id"):
+                    j["favorite"] = False
+            self.toast.show_message("Quitada de Favoritas")
         self._refresh_fav_buttons()
 
     def toggle_favorite(self, song_id: int):
         with get_db() as conn:
             conn.execute("UPDATE songs SET favorite = 1 - COALESCE(favorite, 0) WHERE id = ?", (song_id,))
-            conn.commit()
             fav = conn.execute("SELECT favorite FROM songs WHERE id = ?", (song_id,)).fetchone()["favorite"]
-        if self.current_song and self.current_song["id"] == song_id:
+        if self.current_song and self.current_song.get("id") == song_id:
             self.current_song["favorite"] = fav
         self.toast.show_message("Añadida a Favoritas ♥" if fav else "Quitada de Favoritas")
         self.refresh_all_views()
@@ -2825,7 +2973,7 @@ class PuquichuApp(QMainWindow):
         m.exec(global_pos)
 
     # =================================================================
-    # ATAJOS, ECUALIZADOR, NOTIFICACIONES, MPRIS, SESIÓN
+    # ATAJOS, NOTIFICACIONES, MPRIS, SESIÓN
     # =================================================================
     def _setup_shortcuts(self):
         def sc(keys, slot):
@@ -2866,6 +3014,7 @@ class PuquichuApp(QMainWindow):
         try:
             subprocess.Popen(
                 ["notify-send", "-a", APP_NAME, "-i", icon_path, "-h", f"string:desktop-entry:{APP_ID}", "-t", "4000", title, body],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -2901,10 +3050,11 @@ class PuquichuApp(QMainWindow):
         self.seek_slider.setEnabled(True)
         length = int(song.get("duration") or 0) * 1000
         if length:
-            self.seek_slider.setValue(int(self.resume_ms / length * 1000))
-            self.lbl_time_tot.setText(self._fmt_ms(length))
-        self.lbl_time_cur.setText(self._fmt_ms(self.resume_ms))
-        self.refresh_all_views()
+            self.seek_slider.setValue(max(0, min(1000, int(self.resume_ms / length * 1000))))
+            self._last_tot_txt = self._fmt_ms(length)
+            self.lbl_time_tot.setText(self._last_tot_txt)
+        self._last_cur_txt = self._fmt_ms(self.resume_ms)
+        self.lbl_time_cur.setText(self._last_cur_txt)
 
     def closeEvent(self, e):
         if self.current_song and self.current_song.get("id"):
@@ -2915,7 +3065,7 @@ class PuquichuApp(QMainWindow):
         self.player.stop()
         self.timer.stop()
         # Dar un momento a los trabajos en segundo plano (búsquedas, portadas, descargas)
-        running = [w for w in [*self._workers, self.worker, self.search_worker, *self._old_search_workers] if w and w.isRunning()]
+        running = [w for w in [*self._workers, self.worker] if w and w.isRunning()]
         deadline = time.monotonic() + 1.5
         for w in running:
             w.wait(max(0, int((deadline - time.monotonic()) * 1000)))
@@ -3029,8 +3179,9 @@ class PuquichuApp(QMainWindow):
             self.toast.show_message(f"Se quitaron {plural(len(missing), 'canción', 'canciones')}")
 
     def open_current_song_folder(self):
-        if self.current_song and os.path.exists(self.current_song["file_path"]):
-            self.open_path(str(Path(self.current_song["file_path"]).parent))
+        fp = (self.current_song or {}).get("file_path") or ""
+        if fp and os.path.exists(fp):
+            self.open_path(str(Path(fp).parent))
         else:
             self.open_path(self.settings["download_dir"])
 
@@ -3042,7 +3193,7 @@ class PuquichuApp(QMainWindow):
             os.startfile(path_str)  # type: ignore[attr-defined]
         else:
             opener = "open" if sys.platform == "darwin" else "xdg-open"
-            subprocess.Popen([opener, path_str], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen([opener, path_str], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def _wait_playing(engine, min_ms: int, seconds: float) -> int:
@@ -3061,8 +3212,10 @@ def _smoke_test(window, app):
 
         tone = Path(tempfile.gettempdir()) / "puquichu_tono_prueba.webm"  # WebM/Opus, como YouTube
         subprocess.run(
-            ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:a", "libopus", str(tone)],
-            check=True, timeout=30,
+            ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:a", "libopus", str(tone)],
+            stdin=subprocess.DEVNULL,
+            check=True,
+            timeout=30,
         )
         engine = AudioEngine()
         engine.audio_set_volume(0)
