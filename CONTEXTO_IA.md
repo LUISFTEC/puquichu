@@ -4,8 +4,8 @@ Lee `README.md` en esta misma carpeta antes de realizar cualquier cambio (secci�
 
 ## Resumen
 - **Nombre:** Puquichu. Nombre inventado: *puquy* (lluvias, pasto verde) + *ichu* (pasto seco dorado).
-- **Tipo:** aplicación nativa de escritorio (PyQt6 + QtMultimedia + SQLite + yt-dlp + ffmpeg). **NO es web.** Hoy publicada para Linux.
-- **Entrada:** `app.py` (ventana) → usa `core.py` (lógica), `theme.py` (diseño), `widgets.py` (componentes), `mpris.py` (D-Bus, solo Linux).
+- **Tipo:** aplicación nativa de escritorio (PyQt6 + QtMultimedia + SQLite + yt-dlp + ffmpeg). **NO es web.** Publicada para Windows y Linux.
+- **Entrada:** `app.py` (ventana) → usa `core.py` (lógica), `theme.py` (diseño), `widgets.py` (componentes), `mpris.py` (D-Bus, solo Linux), `winmedia.py` (teclas multimedia globales, solo Windows).
 - **Python:** `venv/bin/python3` dentro de la carpeta del proyecto. El instalador se arma con **Python 3.12** (yt-dlp abandona 3.10); mantener el código compatible con 3.10 por si acaso.
 - **Datos:** desde el código y con datos junto a `app.py` → modo portable (carpeta del proyecto). Instalada → `~/.local/share/puquichu` y `~/Música/Puquichu`.
 - **Repositorio:** https://github.com/LUISFTEC/puquichu (público, GPL-3.0). Rama `main`, etiquetas `vX.Y.Z`.
@@ -17,10 +17,10 @@ venv/bin/python3 app.py
 
 ---
 
-## Estado actual (versión 1.2.3)
+## Estado actual (versión 1.3.0)
 
-- ✅ **Linux (.deb)** publicado en Releases. GitHub Actions (`.github/workflows/instaladores.yml`) lo arma en Ubuntu 22.04,
-  lo instala y lo prueba en Ubuntu 22.04 y 24.04 limpios, y lo publica al subir una etiqueta `v*`.
+- ✅ **Windows (`Puquichu-1.3.0-Setup.exe`)** con Inno Setup, `ffmpeg.exe`/`ffprobe.exe` incluidos, tipografía nativa (`Segoe UI`/`Consolas`), bandeja del sistema y notificaciones Qt, ícono `.ico` multi-resolución y teclas multimedia globales (`winmedia.py`). Armado y probado en limpio en `windows-latest`.
+- ✅ **Linux (.deb)** publicado en Releases. GitHub Actions (`.github/workflows/instaladores.yml`) arma y prueba ambos instaladores en Ubuntu 22.04, Ubuntu 24.04 y Windows limpios, y los publica al subir una etiqueta `v*`.
 - ✅ Prueba automática: `PUQUICHU_SMOKE_TEST=1` (arranque + tono WebM/Opus sin internet) o `=red` (además búsqueda y audio en línea).
 - Lecciones del empaquetado (no repetir errores):
   - **Desde la 1.2 no se usa VLC**: VLC 3 corrige la sincronía audio/video y con Bluetooth descartaba audio y metía ~0,8 s

@@ -1,10 +1,11 @@
-# Arma los instaladores de Puquichu, los prueba en sistemas limpios y los publica en Releases.
-# Se ejecuta al subir una etiqueta de versión (git tag v1.2.0 && git push origin v1.2.0)
-# o a mano desde la pestaña "Actions" (sin publicar).
+# Arma los instaladores de Puquichu (Linux y Windows), los prueba en sistemas limpios y los publica en Releases.
+# Se ejecuta al hacer push en main (arma y prueba sin publicar), al subir una etiqueta de versión
+# (git tag v1.3.0 && git push origin v1.3.0 -> publica en Releases) o a mano desde "Actions".
 name: Instaladores
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -74,6 +75,8 @@ jobs:
       - name: Arrancar la app y reproducir audio
         run: |
           QT_QPA_PLATFORM=offscreen PUQUICHU_SMOKE_TEST=red timeout 120 puquichu 2>&1 | tee prueba.log || true
+          grep -q "PUQUICHU_FFMPEG_OK" prueba.log
+          grep -q "PUQUICHU_DB_OK" prueba.log
           grep -q "PUQUICHU_OK" prueba.log
           grep -q "PUQUICHU_AUDIO_LOCAL_OK" prueba.log
           # YouTube a veces bloquea servidores de centros de datos: solo se avisa, no falla
@@ -82,9 +85,149 @@ jobs:
       - name: Desinstalar limpio
         run: sudo apt-get remove -y puquichu && test ! -e /usr/bin/puquichu
 
+  windows-exe:
+    name: Windows (.exe)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Entorno de Python
+        shell: pwsh
+        run: |
+          python -m venv build-venv
+          build-venv\Scripts\python.exe -m pip install --upgrade pip
+          build-venv\Scripts\python.exe -m pip install -r requirements.txt pyinstaller
+
+      - name: Asegurar Inno Setup 6
+        shell: pwsh
+        run: |
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Construir el instalador .exe (con ffmpeg incluido)
+        shell: pwsh
+        env:
+          PYTHON: build-venv\Scripts\python.exe
+        run: powershell -ExecutionPolicy Bypass -File packaging\windows\build-windows.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: puquichu-windows
+          path: build/Puquichu-*-Setup.exe
+          if-no-files-found: error
+
+  probar-windows:
+    name: Probar instalación (Windows)
+    needs: windows-exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: puquichu-windows
+
+      - name: Instalar en limpio (silencioso, sin permisos de administrador)
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem -Filter "Puquichu-*-Setup.exe" | Select-Object -First 1
+          if (-not $setup) { throw "No se encontró el instalador .exe" }
+          Write-Host "Instalando $($setup.Name)..."
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Instalador falló con código $($p.ExitCode)" }
+
+          $installDir = Join-Path $env:LOCALAPPDATA "Programs\Puquichu"
+          foreach ($f in @(
+            "Puquichu.exe",
+            "ffmpeg\ffmpeg.exe",
+            "ffmpeg\ffprobe.exe",
+            "unins000.exe"
+          )) {
+            $full = Join-Path $installDir $f
+            if (-not (Test-Path $full)) { throw "Falta archivo tras instalar: $full" }
+          }
+          $shortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Puquichu.lnk"
+          if (-not (Test-Path $shortcut)) { throw "No se creó el acceso directo en el menú Inicio: $shortcut" }
+          Write-Host "Instalación verificada en $installDir"
+
+      - name: Verificar ffmpeg incluido
+        shell: pwsh
+        run: |
+          $ff = Join-Path $env:LOCALAPPDATA "Programs\Puquichu\ffmpeg\ffmpeg.exe"
+          & $ff -version | Select-Object -First 2
+          if ($LASTEXITCODE -ne 0) { throw "ffmpeg incluido falló" }
+
+      - name: Arrancar la app instalada y probar audio, DB y motor
+        shell: pwsh
+        run: |
+          $installDir = Join-Path $env:LOCALAPPDATA "Programs\Puquichu"
+          $exe = Join-Path $installDir "Puquichu.exe"
+          $log = Join-Path $PWD "prueba-win.log"
+          Remove-Item -Force -ErrorAction SilentlyContinue $log
+
+          # Quitar cualquier ffmpeg del PATH del runner para probar que Puquichu usa el suyo incluido
+          $cleanPath = ($env:PATH -split ';' | Where-Object { $_ -and -not (Test-Path (Join-Path $_ "ffmpeg.exe")) }) -join ';'
+          $env:PATH = $cleanPath
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $env:PUQUICHU_SMOKE_TEST = "red"
+          $env:PUQUICHU_SMOKE_LOG = $log
+
+          $proc = Start-Process -FilePath $exe -PassThru
+          if (-not $proc.WaitForExit(120000)) {
+            $proc.Kill()
+            if (Test-Path $log) { Get-Content $log }
+            throw "Puquichu no terminó dentro de 120 segundos"
+          }
+          if (-not (Test-Path $log)) {
+            throw "No se generó el registro de pruebas ($log); exitCode=$($proc.ExitCode)"
+          }
+          $content = Get-Content $log -Raw
+          Write-Host "=== Resultado de la prueba en Windows ==="
+          Write-Host $content
+          foreach ($marker in @("PUQUICHU_FFMPEG_OK", "PUQUICHU_DB_OK", "PUQUICHU_AUDIO_LOCAL_OK", "PUQUICHU_OK")) {
+            if ($content -notmatch [regex]::Escape($marker)) {
+              throw "Falta marcador esperado en la prueba: $marker"
+            }
+          }
+          if ($content -notmatch "Programs\\Puquichu\\ffmpeg\\ffmpeg\.exe") {
+            throw "Puquichu no usó el ffmpeg incluido en $installDir"
+          }
+          if ($content -notmatch "PUQUICHU_AUDIO_OK") {
+            Write-Host "::warning::La prueba en línea no pasó en el servidor (posible bloqueo de YouTube a centros de datos)."
+          }
+
+          $dbPath = Join-Path $env:APPDATA "Puquichu\puquichu.db"
+          $cfgPath = Join-Path $env:APPDATA "Puquichu\settings.json"
+          if (-not (Test-Path $dbPath) -or -not (Test-Path $cfgPath)) {
+            throw "No se crearon los datos del usuario en $env:APPDATA\Puquichu"
+          }
+
+      - name: Desinstalar limpio y conservar biblioteca del usuario
+        shell: pwsh
+        run: |
+          $installDir = Join-Path $env:LOCALAPPDATA "Programs\Puquichu"
+          $unins = Join-Path $installDir "unins000.exe"
+          Start-Process -FilePath $unins -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait
+          $deadline = (Get-Date).AddSeconds(20)
+          while ((Test-Path (Join-Path $installDir "Puquichu.exe")) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 500
+          }
+          if (Test-Path (Join-Path $installDir "Puquichu.exe")) {
+            throw "Puquichu.exe sigue existiendo tras desinstalar"
+          }
+          $dbPath = Join-Path $env:APPDATA "Puquichu\puquichu.db"
+          if (-not (Test-Path $dbPath)) {
+            throw "La desinstalación borró la biblioteca del usuario ($dbPath)"
+          }
+          Write-Host "Desinstalación limpia verificada (biblioteca del usuario intacta)."
+
   publicar:
     name: Publicar en Releases
-    needs: [linux-deb, probar-linux]
+    needs: [linux-deb, probar-linux, windows-exe, probar-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -92,8 +235,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: puquichu-deb
+      - uses: actions/download-artifact@v4
+        with:
+          name: puquichu-windows
       - uses: softprops/action-gh-release@v2
         with:
           name: Puquichu ${{ github.ref_name }}
           body_path: packaging/notas-de-version.md
-          files: puquichu_*_amd64.deb
+          files: |
+            puquichu_*_amd64.deb
+            Puquichu-*-Setup.exe

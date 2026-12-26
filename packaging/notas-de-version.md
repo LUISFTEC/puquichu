@@ -1,6 +1,19 @@
-## 📥 Cómo instalar (Linux)
+## 📥 Cómo instalar
 
-**Ubuntu 22.04 o más nuevo, Linux Mint 21+, Pop!_OS, Debian 12, Kubuntu, Zorin…**
+### 🪟 Windows (10 y 11, 64 bits)
+
+1. Descarga el archivo **`Puquichu-…-Setup.exe`** que está más abajo, en *Assets*.
+2. Haz **doble clic** en el instalador.
+   - Si Windows muestra *"Windows protegió tu PC"* (SmartScreen, porque es una app libre sin firma digital de pago): pulsa **Más información** → **Ejecutar de todas formas**.
+3. Sigue el asistente (no necesitas instalar Python ni ffmpeg; todo viene incluido).
+4. Abre **Puquichu** desde el Escritorio o el menú Inicio. ¡Listo! 🌱
+
+Tu música se guarda en **Música\Puquichu** y tu biblioteca en **%APPDATA%\Puquichu**.
+Para desinstalar: desde *Configuración → Aplicaciones* (tu música y tu biblioteca no se borran).
+
+---
+
+### 🐧 Linux (Ubuntu 22.04+, Linux Mint 21+, Pop!_OS, Debian 12, Kubuntu, Zorin…)
 
 1. Descarga el archivo **`puquichu_…_amd64.deb`** que está más abajo, en *Assets*.
 2. Haz **doble clic** en el archivo descargado: se abre el Centro de software.
@@ -18,30 +31,22 @@ Para desinstalar: `sudo apt remove puquichu` (tu música y tu biblioteca no se b
 
 Tu música se guarda en **~/Música/Puquichu** y tu biblioteca en **~/.local/share/puquichu**.
 
-> 🪟 Windows y 🍎 macOS: en preparación.
+> 🍎 macOS: en preparación.
 
 ---
 
-## ✨ Novedades de la 1.2
+## ✨ Novedades de la 1.3
 
-- ⚡ **1.2.3 — Más rápida, más estable y barra superior unificada**:
-  - Se eliminó la barra superior separada y duplicada: ahora los controles de ventana (`−`, `□`, `×`) se integran de forma limpia dentro del panel principal, ganando más espacio vertical y claridad visual.
-  - Navegación entre páginas hasta **8× más rápida** (caché de biblioteca, iconos y fuentes, actualización perezosa de vistas e índices en SQLite) y arranque más ágil con carga diferida de `yt-dlp`.
-  - Búsqueda local instantánea e insensible a tildes, clasificador de géneros sin falsos positivos y caché de enlaces en línea.
-  - Correcciones en el motor de audio (pausa durante carga, retroceso en barra, respaldo de posición), MPRIS (`SetPosition`) y tarjetas de Explorar.
+- 🪟 **Versión completa para Windows (`Puquichu-1.3.0-Setup.exe`)**:
+  - Instalador nativo con asistente en español (Inno Setup), acceso directo en Inicio y Escritorio, y desinstalador limpio que conserva tu música.
+  - **Todo incluido**: viene con `ffmpeg` y motor de audio QtMultimedia integrados, listo para escuchar y guardar sin instalar nada extra.
+  - **Integración con Windows**: tipografía nativa (*Segoe UI* / *Consolas*), ícono propio en la barra de tareas y bandeja del sistema, notificaciones de escritorio nativas, teclas multimedia globales (`▶`, `⏭`, `⏮`, `⏹`) y detección automática de tu carpeta *Música* (aunque la hayas movido a otro disco).
+  - Manejo seguro de archivos abiertos al cambiar género o eliminar la canción que está sonando.
 
-- 🔈 **1.2.2 — Selector de salida de audio y mezclador del sistema**: elige en qué parlante suena desde el botón
-  de parlante del reproductor o directamente desde el control de volumen del sistema (KDE/GNOME); Puquichu obedece
-  al instante y mantiene el parlante elegido entre canciones. Si el parlante se desconecta, usa la salida del
-  sistema y vuelve solo cuando se reconecta.
+## ✨ Incluido desde la 1.2
 
-- 🔊 **Nuevo motor de audio**: se acabó la pausa y el "trabado" al empezar o al adelantar, sobre todo con parlantes **Bluetooth**.
-  Además empieza a sonar más rápido (≈0,3 s en canciones en línea).
-- ▶️ **Reproducción continua arreglada**: sigue en orden la lista donde elegiste la canción (biblioteca, Escuchado recientemente,
-  Top Perú, búsqueda, top del artista…) y ya no salta ni repite canciones al reordenarse la biblioteca.
-- Si una canción falla durante la reproducción continua, pasa a la siguiente en vez de detenerse.
-- Al abrir la app, la última canción retoma **directo en el segundo donde quedó**.
-- 🔒 Seguridad: los títulos que llegan de internet se muestran siempre como texto; caché privada en `~/.cache/puquichu`;
-  descargas con límite de tiempo y tamaño; base de datos más robusta.
-- Ya no necesita VLC (instalador más simple; base para Windows y Mac).
-- Se quitó el ecualizador (dependía de VLC); volverá más adelante.
+- ⚡ **Más rápida, más estable y barra superior unificada**: controles de ventana (`−`, `□`, `×`) integrados dentro del panel principal, navegación hasta **8× más rápida**, búsqueda local instantánea sin tildes y carga diferida de `yt-dlp`.
+- 🔈 **Selector de salida de audio**: elige en qué parlante suena desde el botón de parlante del reproductor; Puquichu recuerda tu parlante y se reconecta automáticamente.
+- 🔊 **Motor de audio limpio (QtMultimedia)**: sin pausas ni cortes con parlantes Bluetooth y arranque rápido en canciones en línea.
+- ▶️ **Reproducción continua y sesión**: sigue el orden de la lista elegida, salta canciones con error sin detenerse y retoma la última canción donde la dejaste.
+- 🔒 **Seguridad**: títulos siempre como texto plano, caché privada y descargas con límites de tiempo y tamaño.

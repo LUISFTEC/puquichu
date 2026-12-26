@@ -38,6 +38,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QStackedWidget,
+    QSystemTrayIcon,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -66,6 +67,8 @@ from core import (
     clean_interrupted_downloads,
     detect_genre,
     extract_artist_from_title,
+    ffmpeg_executable,
+    format_display_path,
     genre_folder,
     get_db,
     init_and_migrate_db,
@@ -83,6 +86,11 @@ except Exception:  # pragma: no cover - Windows / macOS
 
     def build_metadata(*_args, **_kw):
         return {}
+
+try:  # Teclas multimedia globales en Windows (Win32 RegisterHotKey)
+    from winmedia import WinMediaKeys
+except Exception:  # pragma: no cover - Linux / macOS
+    WinMediaKeys = None
 from theme import (
     SEASONS,
     C,
@@ -125,7 +133,13 @@ from widgets import (
     show_message,
 )
 
-ICON_PATH = ASSETS_DIR / "puquichu.png" if (ASSETS_DIR / "puquichu.png").exists() else DATA_DIR / "puquichu.png"
+_ICON_NAME = "puquichu.ico" if sys.platform.startswith("win") else "puquichu.png"
+if (ASSETS_DIR / _ICON_NAME).exists():
+    ICON_PATH = ASSETS_DIR / _ICON_NAME
+elif (ASSETS_DIR / "puquichu.png").exists():
+    ICON_PATH = ASSETS_DIR / "puquichu.png"
+else:
+    ICON_PATH = DATA_DIR / "puquichu.png"
 FAV_FILTER = "__fav__"
 
 EXPLORE_GENRES = [
@@ -176,7 +190,14 @@ class PuquichuApp(QMainWindow):
             except OSError:
                 pass
 
-        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
+        win_flags = Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
+        if sys.platform.startswith("win"):
+            win_flags |= (
+                Qt.WindowType.WindowSystemMenuHint
+                | Qt.WindowType.WindowMinimizeButtonHint
+                | Qt.WindowType.WindowMaximizeButtonHint
+            )
+        self.setWindowFlags(win_flags)
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(QIcon(str(ICON_PATH)))
         self.resize(1340, 840)
@@ -238,6 +259,8 @@ class PuquichuApp(QMainWindow):
 
         self._accent_labels: list[tuple[QLabel, str, int]] = []
         self.mpris = None
+        self.win_media = None
+        self.tray_icon: QSystemTrayIcon | None = None
 
         self._build_ui()
         try:
@@ -246,6 +269,14 @@ class PuquichuApp(QMainWindow):
                 self.mpris = None
         except Exception:
             self.mpris = None
+        if sys.platform.startswith("win") and WinMediaKeys is not None:
+            try:
+                self.win_media = WinMediaKeys(self)
+                if not self.win_media.ok:
+                    self.win_media = None
+            except Exception:
+                self.win_media = None
+        self._setup_tray()
         self._setup_shortcuts()
 
         self.timer = QTimer(self)
@@ -980,15 +1011,16 @@ class PuquichuApp(QMainWindow):
         b.setCursor(Qt.CursorShape.PointingHandCursor)
         b.clicked.connect(self.check_missing_files)
         lay.addLayout(self._settings_row("Canciones perdidas", "Busca canciones cuyo archivo ya no existe en el disco.", b))
-        lay.addLayout(self._settings_row(f"Puquichu {APP_VERSION}", f"Tus datos se guardan en {str(DATA_DIR).replace(str(Path.home()), '~')}", None))
+        lay.addLayout(self._settings_row(f"Puquichu {APP_VERSION}", f"Tus datos se guardan en {format_display_path(str(DATA_DIR))}", None))
         vbox.addWidget(card)
 
         # Atajos
-        card, lay = self._settings_card(
-            "keyboard",
-            "Atajos de teclado",
-            "Funcionan con la ventana abierta. Las teclas multimedia (▶ ⏭ ⏮) y el control del panel de KDE funcionan siempre.",
+        shortcuts_desc = (
+            "Funcionan con la ventana abierta. Las teclas multimedia (▶ ⏭ ⏮) también funcionan aunque Puquichu esté en segundo plano."
+            if sys.platform.startswith("win")
+            else "Funcionan con la ventana abierta. Las teclas multimedia (▶ ⏭ ⏮) y el control del panel de KDE/GNOME funcionan siempre."
         )
+        card, lay = self._settings_card("keyboard", "Atajos de teclado", shortcuts_desc)
         grid = QGridLayout()
         grid.setHorizontalSpacing(18)
         grid.setVerticalSpacing(10)
@@ -1261,7 +1293,7 @@ class PuquichuApp(QMainWindow):
             self._sidebar_version = self._data_version
         self._sync_visible_page()
         dl_dir = self.settings.get("download_dir", "")
-        self.sidebar_storage_lbl.setText(dl_dir.replace(str(Path.home()), "~"))
+        self.sidebar_storage_lbl.setText(format_display_path(dl_dir))
         self.sidebar_mode_lbl.setText("Subcarpetas por género" if self.settings.get("organize_by_genre", True) else "Carpeta única")
         self._refresh_visual_state()
 
@@ -1936,7 +1968,7 @@ class PuquichuApp(QMainWindow):
         d["added"].setText(humanize_dt(song.get("added_at")) if song.get("added_at") else "—")
         d["last"].setText(humanize_dt(song.get("last_played")) if not is_stream else "Ahora")
         d["genre"].setText(genre)
-        d["path"].setText(str(path).replace(str(Path.home()), "~") if exists else ("Se está guardando…" if self._is_saving(song.get("source_id")) else "—"))
+        d["path"].setText(format_display_path(str(path)) if exists else ("Se está guardando…" if self._is_saving(song.get("source_id")) else "—"))
 
         # Más del artista en tu biblioteca
         self._clear_layout(self.sp_more_row)
@@ -2375,7 +2407,7 @@ class PuquichuApp(QMainWindow):
             self.hero_meta.setText("Sonando desde internet · guardándose en tu biblioteca…" if saving else "Sonando desde internet · no se guarda (modo solo en línea)")
         else:
             self.hero_genre_badge.setText(f"{genre}  ·  {plural(plays, 'escucha', 'escuchas')}")
-            self.hero_meta.setText((song.get("file_path") or "").replace(str(Path.home()), "~"))
+            self.hero_meta.setText(format_display_path(song.get("file_path") or ""))
         self.footer_art.setPixmap(cached_artwork(genre, thumb, 58, 8))
         self.footer_title.setText(title)
         self.footer_sub.setText(f"{artist}  ·  {genre}")
@@ -2843,11 +2875,24 @@ class PuquichuApp(QMainWindow):
                 target_dir.mkdir(parents=True, exist_ok=True)
                 candidate = target_dir / cur_path.name
                 if candidate.resolve() != cur_path.resolve() and not candidate.exists():
+                    # En Windows el reproductor mantiene abierto el archivo: se suelta y se retoma en el mismo punto
+                    release = (
+                        sys.platform.startswith("win")
+                        and self.current_song is not None
+                        and self.current_song.get("id") == song_id
+                        and self.media_loaded
+                    )
+                    was_playing = self.player.is_playing() if release else False
+                    resume_pos = self.player.last_position() if release else 0
+                    if release:
+                        self.player.stop()
                     try:
                         shutil.move(str(cur_path), str(candidate))
                         new_path = candidate
                     except Exception:
                         new_path = cur_path
+                    if release:
+                        self.player.load(str(new_path), start_ms=resume_pos, autoplay=was_playing)
             conn.execute("UPDATE songs SET genre = ?, file_path = ? WHERE id = ?", (new_genre, str(new_path), song_id))
             conn.commit()
             updated = dict(conn.execute("SELECT * FROM songs WHERE id = ?", (song_id,)).fetchone())
@@ -3007,19 +3052,57 @@ class PuquichuApp(QMainWindow):
             sc(QKeySequence(Qt.Key.Key_MediaNext), lambda: self.play_next_song())
             sc(QKeySequence(Qt.Key.Key_MediaPrevious), self.play_previous_song)
 
+    def _setup_tray(self):
+        """Bandeja del sistema en Windows/macOS (y soporte de notificaciones nativas Qt)."""
+        if os.environ.get("PUQUICHU_SMOKE_TEST"):
+            return
+        if sys.platform.startswith("linux") and shutil.which("notify-send"):
+            return
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        try:
+            tray = QSystemTrayIcon(self.windowIcon(), self)
+            tray.setToolTip(APP_NAME)
+            menu = QMenu(self)
+            menu.addAction("Abrir Puquichu").triggered.connect(self.mpris_raise)
+            menu.addSeparator()
+            menu.addAction("Reproducir / Pausar").triggered.connect(self.toggle_play_pause)
+            menu.addAction("Siguiente").triggered.connect(lambda: self.play_next_song())
+            menu.addAction("Anterior").triggered.connect(self.play_previous_song)
+            menu.addSeparator()
+            menu.addAction("Salir").triggered.connect(self.close)
+            tray.setContextMenu(menu)
+            tray.activated.connect(
+                lambda reason: self.mpris_raise()
+                if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick)
+                else None
+            )
+            tray.show()
+            self.tray_icon = tray
+        except Exception:
+            self.tray_icon = None
+
     def desktop_notify(self, title: str, body: str, icon: str = ""):
-        if not self.settings.get("notifications", True) or self.isActiveWindow() or not shutil.which("notify-send"):
+        if not self.settings.get("notifications", True) or self.isActiveWindow():
             return
         icon_path = icon if icon and os.path.exists(icon) else str(ICON_PATH)
-        try:
-            subprocess.Popen(
-                ["notify-send", "-a", APP_NAME, "-i", icon_path, "-h", f"string:desktop-entry:{APP_ID}", "-t", "4000", title, body],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except OSError:
-            pass
+        if shutil.which("notify-send"):
+            try:
+                subprocess.Popen(
+                    ["notify-send", "-a", APP_NAME, "-i", icon_path, "-h", f"string:desktop-entry:{APP_ID}", "-t", "4000", title, body],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                pass
+            return
+        if self.tray_icon is not None and QSystemTrayIcon.supportsMessages():
+            try:
+                qicon = QIcon(icon_path) if os.path.exists(icon_path) else self.windowIcon()
+                self.tray_icon.showMessage(title, body, qicon, 4000)
+            except Exception:
+                pass
 
     def mpris_status(self) -> str:
         if not self.current_song:
@@ -3064,6 +3147,10 @@ class PuquichuApp(QMainWindow):
         save_settings(self.settings)
         self.player.stop()
         self.timer.stop()
+        if self.win_media is not None:
+            self.win_media.stop()
+        if self.tray_icon is not None:
+            self.tray_icon.hide()
         # Dar un momento a los trabajos en segundo plano (búsquedas, portadas, descargas)
         running = [w for w in [*self._workers, self.worker] if w and w.isRunning()]
         deadline = time.monotonic() + 1.5
@@ -3205,53 +3292,129 @@ def _wait_playing(engine, min_ms: int, seconds: float) -> int:
     return engine.get_time()
 
 
+def _smoke_log(line: str):
+    if sys.stdout is not None:
+        try:
+            print(line, flush=True)
+        except Exception:
+            pass
+    log_file = os.environ.get("PUQUICHU_SMOKE_LOG")
+    if log_file:
+        try:
+            with open(log_file, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
+
+def _wait_loaded(engine, seconds: float) -> tuple[int, str]:
+    """Espera a que el motor cargue/decodifique un archivo y devuelve (duración_ms, error)."""
+    from PyQt6.QtMultimedia import QMediaPlayer
+
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        QApplication.processEvents()
+        if engine.get_length() > 0 and engine._player.mediaStatus() in (
+            QMediaPlayer.MediaStatus.LoadedMedia,
+            QMediaPlayer.MediaStatus.BufferedMedia,
+            QMediaPlayer.MediaStatus.EndOfMedia,
+        ):
+            return engine.get_length(), engine._player.errorString()
+        if engine._player.mediaStatus() == QMediaPlayer.MediaStatus.InvalidMedia:
+            return 0, engine._player.errorString() or "InvalidMedia"
+        time.sleep(0.05)
+    return engine.get_length(), engine._player.errorString()
+
+
 def _smoke_test(window, app):
-    """Prueba automática usada por GitHub Actions: arranque, audio local y (opcional) en línea."""
+    """Prueba automática usada por GitHub Actions: arranque, ffmpeg, audio local y (opcional) en línea."""
+    ff_bin = ffmpeg_executable()
+    _smoke_log(f"PUQUICHU_FFMPEG_{'OK' if ff_bin else 'FALLO'} {ff_bin or 'no encontrado'}")
+
+    # Verificar base de datos y ajustes
+    try:
+        with get_db() as conn:
+            conn.execute("SELECT COUNT(*) FROM songs").fetchone()
+        _smoke_log(f"PUQUICHU_DB_OK {DATA_DIR}")
+    except Exception as e:
+        _smoke_log(f"PUQUICHU_DB_FALLO {type(e).__name__}: {e}")
+
     try:
         import tempfile
 
         tone = Path(tempfile.gettempdir()) / "puquichu_tono_prueba.webm"  # WebM/Opus, como YouTube
+        run_kw = {"stdin": subprocess.DEVNULL, "check": True, "timeout": 30}
+        if sys.platform.startswith("win"):
+            run_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         subprocess.run(
-            ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:a", "libopus", str(tone)],
-            stdin=subprocess.DEVNULL,
-            check=True,
-            timeout=30,
+            [ff_bin or "ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:a", "libopus", str(tone)],
+            **run_kw,
         )
+        outputs = QMediaDevices.audioOutputs()
         engine = AudioEngine()
         engine.audio_set_volume(0)
         engine.load(str(tone))
         played = _wait_playing(engine, 1000, 10)
+        if played >= 1000:
+            _smoke_log(f"PUQUICHU_AUDIO_LOCAL_OK {played} ms outputs={len(outputs)}")
+        elif len(outputs) == 0:
+            # En servidores Windows sin tarjeta de sonido, verificar que QtMultimedia + FFmpeg decodifica el WebM/Opus
+            dur_ms, err = _wait_loaded(engine, 5)
+            if dur_ms >= 2000 and not err:
+                _smoke_log(f"PUQUICHU_AUDIO_LOCAL_OK decode_only {dur_ms} ms outputs=0")
+            else:
+                _smoke_log(f"PUQUICHU_AUDIO_LOCAL_FALLO {played} ms dur={dur_ms} err={err} outputs=0")
+        else:
+            _smoke_log(f"PUQUICHU_AUDIO_LOCAL_FALLO {played} ms outputs={len(outputs)}")
         engine.stop()
-        print(f"PUQUICHU_AUDIO_LOCAL_{'OK' if played >= 1000 else 'FALLO'} {played} ms", flush=True)
     except Exception as e:
-        print(f"PUQUICHU_AUDIO_LOCAL_FALLO {type(e).__name__}: {e}", flush=True)
+        _smoke_log(f"PUQUICHU_AUDIO_LOCAL_FALLO {type(e).__name__}: {e}")
+
     if os.environ["PUQUICHU_SMOKE_TEST"] == "red":
         try:
-            import yt_dlp
+            yt_dlp = get_yt_dlp()
 
             with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": "in_playlist"}) as ydl:
                 hit = ydl.extract_info("ytsearch1:los kjarkas llorando se fue", download=False)["entries"][0]
-            print(f"PUQUICHU_RED_OK {hit.get('title')}", flush=True)
+            _smoke_log(f"PUQUICHU_RED_OK {hit.get('title')}")
             with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "format": "bestaudio[acodec=opus]/bestaudio"}) as ydl:
                 stream = ydl.extract_info(hit["url"], download=False)["url"]
             engine = AudioEngine()
             engine.audio_set_volume(0)
             engine.load(stream)
             played = _wait_playing(engine, 1500, 15)
+            if played >= 1500:
+                _smoke_log(f"PUQUICHU_AUDIO_OK {played} ms")
+            elif len(QMediaDevices.audioOutputs()) == 0:
+                dur_ms, err = _wait_loaded(engine, 8)
+                _smoke_log(f"PUQUICHU_AUDIO_{'OK' if dur_ms > 0 and not err else 'FALLO'} decode_only {dur_ms} ms")
+            else:
+                _smoke_log(f"PUQUICHU_AUDIO_FALLO {played} ms")
             engine.stop()
-            print(f"PUQUICHU_AUDIO_{'OK' if played >= 1500 else 'FALLO'} {played} ms", flush=True)
         except Exception as e:  # YouTube puede bloquear servidores de centros de datos
-            print(f"PUQUICHU_RED_FALLO {type(e).__name__}: {str(e)[:200]}", flush=True)
-    print(f"PUQUICHU_OK {APP_VERSION} yt-dlp {ytdlp_version()} mpris={'si' if window.mpris else 'no'}", flush=True)
+            _smoke_log(f"PUQUICHU_RED_FALLO {type(e).__name__}: {str(e)[:200]}")
+
+    media_info = f"mpris={'si' if window.mpris else 'no'}"
+    if sys.platform.startswith("win"):
+        media_info = f"winmedia={'si' if window.win_media else 'no'}"
+    _smoke_log(f"PUQUICHU_OK {APP_VERSION} yt-dlp {ytdlp_version()} {media_info}")
     window.close()
     app.quit()
 
 
 def main():
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(f"LUISFTEC.{APP_NAME}")
+        except Exception:
+            pass
     if os.environ.get("PUQUICHU_SMOKE_TEST"):
         import faulthandler
 
-        faulthandler.dump_traceback_later(60, exit=True)  # si se cuelga, muestra dónde
+        if sys.stderr is not None:
+            faulthandler.dump_traceback_later(60, exit=True)  # si se cuelga, muestra dónde
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setApplicationName(APP_NAME)
@@ -3267,8 +3430,10 @@ def main():
     code = app.exec()
     # Los datos ya se guardaron al cerrar la ventana. Si quedó algún hilo esperando a internet,
     # se sale sin esperarlo (evita errores o cierres forzados al apagar Python con hilos vivos).
-    sys.stdout.flush()
-    sys.stderr.flush()
+    if sys.stdout is not None:
+        sys.stdout.flush()
+    if sys.stderr is not None:
+        sys.stderr.flush()
     os._exit(code)
 
 

@@ -6,6 +6,7 @@ La paleta nace del campo de la sierra:
 """
 import os
 import re
+import sys
 from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
@@ -26,7 +27,15 @@ from PyQt6.QtGui import (
 
 from core import CACHE_DIR, GENRE_COLORS
 
-UI_FONT = "Ubuntu Sans"
+if sys.platform.startswith("win"):
+    UI_FONT = "Segoe UI"
+    MONO_FONT = "Consolas"
+elif sys.platform == "darwin":
+    UI_FONT = "SF Pro Text"
+    MONO_FONT = "Menlo"
+else:
+    UI_FONT = "Ubuntu Sans"
+    MONO_FONT = "Ubuntu Sans Mono"
 
 # Colores fijos de las dos estaciones (se usan en el logo y en detalles)
 GREEN_PUQUY = "#86cf4a"
@@ -679,7 +688,7 @@ _QSS_TEMPLATE = """
 QMainWindow { background-color: @bg; }
 QWidget {
     color: @text;
-    font-family: '__FONT__', 'Ubuntu', 'Noto Sans', sans-serif;
+    font-family: '__FONT__', 'Segoe UI', 'Ubuntu', 'Noto Sans', sans-serif;
     font-size: 13px;
 }
 QWidget#Root { background-color: @bg; }
@@ -730,7 +739,7 @@ QLabel#GlassBadge {
 }
 QLabel#PlayerTitle { font-size: 14px; font-weight: 700; color: @text; }
 QLabel#PlayerSub { font-size: 12px; color: @muted; }
-QLabel#Time { font-size: 11px; color: @muted; font-family: 'Ubuntu Sans Mono', 'Ubuntu Mono', monospace; }
+QLabel#Time { font-size: 11px; color: @muted; font-family: '__MONO_FONT__', 'Consolas', 'Ubuntu Mono', monospace; }
 QLabel#IconTile { background-color: @accent_lo; border-radius: 10px; }
 QLabel#Kbd {
     background-color: @elev; border: 1px solid @border; border-bottom: 2px solid @border;
@@ -924,6 +933,7 @@ def build_qss() -> str:
     for key in sorted(C, key=len, reverse=True):
         qss = qss.replace(f"@{key}", C[key])
     qss = qss.replace("__FONT__", UI_FONT)
+    qss = qss.replace("__MONO_FONT__", MONO_FONT)
     qss = qss.replace("__CHEVRON_R__", _ui_asset("chevron_r", "chevron_right", C["muted"], 14))
     qss = qss.replace("__CHEVRON__", _ui_asset("chevron", "chevron_down", C["muted"], 16))
     return qss

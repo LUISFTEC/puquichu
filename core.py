@@ -22,7 +22,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 APP_NAME = "Puquichu"
 APP_ID = "puquichu"
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.3.0"
 
 # =====================================================================
 # RUTAS: modo "código fuente" (portable) o modo "instalado"
@@ -43,6 +43,74 @@ APP_DIR = Path(getattr(sys, "_MEIPASS", SOURCE_DIR))
 ASSETS_DIR = APP_DIR / "assets"
 
 
+def ffmpeg_dir() -> Path | None:
+    """Carpeta donde vive el ffmpeg incluido con la app (Windows/paquete portable)."""
+    exe_name = "ffmpeg.exe" if sys.platform.startswith("win") else "ffmpeg"
+    candidates: list[Path] = []
+    if FROZEN:
+        exe_parent = Path(sys.executable).resolve().parent
+        candidates.extend([exe_parent / "ffmpeg", exe_parent])
+    candidates.extend([APP_DIR / "ffmpeg", APP_DIR, SOURCE_DIR / "ffmpeg"])
+    for folder in candidates:
+        if (folder / exe_name).is_file():
+            return folder
+    return None
+
+
+def ffmpeg_executable() -> str | None:
+    """Ruta a ffmpeg (prioriza el incluido con el instalador, luego el del sistema)."""
+    bundled = ffmpeg_dir()
+    if bundled is not None:
+        exe_name = "ffmpeg.exe" if sys.platform.startswith("win") else "ffmpeg"
+        return str(bundled / exe_name)
+    return shutil.which("ffmpeg")
+
+
+_BUNDLED_FFMPEG_DIR = ffmpeg_dir()
+if _BUNDLED_FFMPEG_DIR is not None:
+    _ff_str = str(_BUNDLED_FFMPEG_DIR)
+    _cur_path = os.environ.get("PATH", "")
+    if _ff_str not in _cur_path.split(os.pathsep):
+        os.environ["PATH"] = _ff_str + (os.pathsep + _cur_path if _cur_path else "")
+
+
+def format_display_path(path_str: str) -> str:
+    """Formatea una ruta para mostrarla al usuario (usa '~' en Linux/macOS)."""
+    if not path_str:
+        return ""
+    if sys.platform.startswith("win"):
+        return path_str
+    return path_str.replace(str(Path.home()), "~")
+
+
+def _windows_known_music_dir() -> Path | None:
+    """Consulta la carpeta Música real del usuario en Windows (incluso si fue movida a otro disco)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        # FOLDERID_Music = {4BD8D571-6D19-48D3-BE97-422220080E43}
+        fid = _GUID(0x4BD8D571, 0x6D19, 0x48D3, (ctypes.c_ubyte * 8)(0xBE, 0x97, 0x42, 0x22, 0x20, 0x08, 0x0E, 0x43))
+        out_ptr = ctypes.c_wchar_p()
+        hr = ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(fid), 0, None, ctypes.byref(out_ptr))
+        if hr == 0 and out_ptr.value:
+            try:
+                return Path(out_ptr.value)
+            finally:
+                ctypes.windll.ole32.CoTaskMemFree(out_ptr)
+    except Exception:
+        pass
+    return None
+
+
 def _user_data_dir() -> Path:
     if sys.platform.startswith("win"):
         return Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / APP_NAME
@@ -52,8 +120,12 @@ def _user_data_dir() -> Path:
 
 
 def _user_music_dir() -> Path:
-    """Carpeta 'Música' del usuario (respeta el idioma del sistema en Linux: ~/Música)."""
-    if sys.platform.startswith("linux"):
+    """Carpeta 'Música' del usuario (respeta el idioma del sistema en Linux y Windows)."""
+    if sys.platform.startswith("win"):
+        known = _windows_known_music_dir()
+        if known and known != Path.home():
+            return known / APP_NAME
+    elif sys.platform.startswith("linux"):
         try:
             out = subprocess.run(["xdg-user-dir", "MUSIC"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3).stdout.strip()
             if out and Path(out) != Path.home():
@@ -543,15 +615,17 @@ def audio_format_options(audio_fmt: str, for_stream: bool = False) -> dict:
     'best' guarda el Opus original sin recodificar (la mejor calidad real).
     'mp3_320' recodifica: más compatible con radios/USB, pero no suena mejor que el original.
     """
-    has_ffmpeg = shutil.which("ffmpeg") is not None
+    has_ffmpeg = ffmpeg_executable() is not None
+    extra = {"ffmpeg_location": str(_BUNDLED_FFMPEG_DIR)} if _BUNDLED_FFMPEG_DIR is not None else {}
     if audio_fmt == "m4a":
-        return {"format": "bestaudio[ext=m4a]/bestaudio/best"}
+        return {"format": "bestaudio[ext=m4a]/bestaudio/best", **extra}
     if audio_fmt == "mp3_320" and not for_stream and has_ffmpeg:
         return {
             "format": "bestaudio/best",
             "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "320"}],
+            **extra,
         }
-    opts = {"format": "bestaudio[acodec=opus]/bestaudio/best"}
+    opts = {"format": "bestaudio[acodec=opus]/bestaudio/best", **extra}
     if not for_stream and has_ffmpeg:
         # Extrae el Opus del contenedor .webm a .opus sin perder calidad (copia directa)
         opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "opus"}]

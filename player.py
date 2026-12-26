@@ -187,6 +187,8 @@ class AudioEngine(QObject):
         self._autoplay = False
         self._last_pos = 0
         self._player.stop()
+        # Libera el archivo abierto (en Windows evita bloqueos al mover o borrar la canción actual)
+        self._player.setSource(QUrl())
 
     def is_remote(self) -> bool:
         return self._player.source().scheme() in ("http", "https")

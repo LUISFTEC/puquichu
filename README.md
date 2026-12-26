@@ -1,6 +1,6 @@
 # Puquichu 🌱
 
-**Reproductor de música de escritorio para Linux** — busca una canción, suena al instante y queda guardada en tu equipo para escucharla sin internet.
+**Reproductor de música de escritorio para Windows y Linux** — busca una canción, suena al instante y queda guardada en tu equipo para escucharla sin internet.
 
 > **puquy** (quechua): la temporada de lluvias, cuando brota el pasto verde en la sierra.
 > **ichu** (quechua): el pasto de la puna, dorado en la temporada seca.
@@ -48,7 +48,17 @@ Hecho con **Python + PyQt6 (QtMultimedia) + SQLite + yt-dlp**. Es una aplicació
 Se instala solo lo necesario (ffmpeg). Tu música queda en `~/Música/Puquichu` y tu biblioteca en `~/.local/share/puquichu`.
 Para desinstalar: desde el Centro de software o con `sudo apt remove puquichu` (tu música no se borra).
 
-### Windows y macOS
+### Windows (10 y 11, 64 bits)
+
+1. Entra a **[Releases → última versión](https://github.com/LUISFTEC/puquichu/releases/latest)**.
+2. Descarga el archivo **`Puquichu-…-Setup.exe`** (en *Assets*).
+3. Haz **doble clic** en el instalador. Si Windows muestra *"Windows protegió tu PC"* (SmartScreen), pulsa **Más información** → **Ejecutar de todas formas**.
+4. Sigue el asistente: todo viene incluido (Python, Qt y ffmpeg). Abre **Puquichu** desde el Escritorio o el menú Inicio. 🌱
+
+Tu música queda en `Música\Puquichu` y tu biblioteca en `%APPDATA%\Puquichu`.
+Para desinstalar: desde *Configuración → Aplicaciones* (tu música y tu biblioteca no se borran).
+
+### macOS
 🚧 En preparación.
 
 ---
@@ -71,9 +81,17 @@ build-venv/bin/pip install -r requirements.txt pyinstaller
 PYTHON=build-venv/bin/python packaging/linux/build-deb.sh   # -> build/puquichu_<versión>_amd64.deb
 ```
 
-Al publicar una versión (`git tag v1.2.0 && git push origin v1.2.0`), GitHub Actions
-(`.github/workflows/instaladores.yml`) arma el `.deb` en Ubuntu 22.04, lo instala y lo prueba en
-Ubuntu 22.04 y 24.04 limpios, y lo publica en *Releases* con las notas de `packaging/notas-de-version.md`.
+### Armar el instalador .exe (Windows)
+```powershell
+python -m venv build-venv
+build-venv\Scripts\pip install -r requirements.txt pyinstaller
+$env:PYTHON = "build-venv\Scripts\python.exe"
+powershell -ExecutionPolicy Bypass -File packaging\windows\build-windows.ps1   # -> build\Puquichu-<versión>-Setup.exe
+```
+
+Al publicar una versión (`git tag v1.3.0 && git push origin v1.3.0`), GitHub Actions
+(`.github/workflows/instaladores.yml`) arma y prueba el `.deb` (Ubuntu 22.04 y 24.04) y el `.exe`
+(Windows 64 bits), y los publica en *Releases* con las notas de `packaging/notas-de-version.md`.
 
 ---
 
@@ -102,9 +120,10 @@ Ubuntu 22.04 y 24.04 limpios, y lo publica en *Releases* con las notas de `packa
 | `theme.py` | Sistema de diseño: paleta de estaciones (`SEASONS`, `C`), iconos vectoriales (`draw_icon`), logo, carátulas y hoja de estilos (`build_qss`). |
 | `widgets.py` | Componentes dibujados a mano: barra de título, tarjetas, filas de resultados, tabla de biblioteca, diálogos, avisos, interruptores, barra deslizante. |
 | `player.py` | Motor de audio (QtMultimedia): reproduce archivos y enlaces en línea. |
-| `mpris.py` | Integración MPRIS2 por D-Bus. |
-| `assets/` | Ícono de la aplicación. |
-| `packaging/` | Receta de PyInstaller, script del `.deb` y notas de versión. |
+| `mpris.py` | Integración MPRIS2 por D-Bus (Linux). |
+| `winmedia.py` | Teclas multimedia globales en Windows (Win32). |
+| `assets/` | Íconos de la aplicación (`.png` y `.ico`). |
+| `packaging/` | Receta de PyInstaller, scripts de `.deb` (Linux) y `.exe` (Windows / Inno Setup), y notas de versión. |
 
 Datos del usuario (no se suben a git): `settings.json` (preferencias), `puquichu.db` (biblioteca SQLite) y la música en subcarpetas por género.
 En la app instalada viven en `~/.local/share/puquichu/` y `~/Música/Puquichu/`; si ejecutas desde el código y ya existen junto a `app.py`, se usan ahí (modo portable).
