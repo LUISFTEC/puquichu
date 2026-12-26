@@ -153,17 +153,17 @@ Cada usuario es responsable de respetar los derechos de autor y los términos de
 
 ## 🤖 Notas para asistentes de IA / agentes de código
 
-1. Es una **app de escritorio nativa**: no convertirla en web ni levantar servidores salvo pedido explícito.
-2. Usar el entorno virtual del proyecto: `venv/bin/python3`.
-3. **No perder datos del usuario**: columnas nuevas solo con `ALTER TABLE` dentro de `init_and_migrate_db()` (`core.py`).
-4. Colores: usar los tokens de `C` (`theme.py`), nunca hex sueltos para el acento, para que el cambio de estación funcione.
-5. Iconos: agregarlos en `draw_icon()` (`theme.py`); no usar emojis en la interfaz.
-6. Para probar la interfaz sin abrir ventana: `QT_QPA_PLATFORM=offscreen` y `widget.grab().save(...)`.
+1. Es una **app de escritorio nativa en Rust**: no convertirla en web ni usar Electron/WebView.
+2. Compilar y probar con `cargo test` y `cargo run --release`.
+3. **No perder datos del usuario**: columnas nuevas solo con `ALTER TABLE` dentro de `init_and_migrate_db()` ([db.rs](src/db.rs)).
+4. Colores: usar los tokens de `Palette` ([theme.rs](src/ui/theme.rs)), nunca hex sueltos para el acento, para que el cambio de estación funcione.
+5. Iconos: agregarlos en `Icon` ([icons.rs](src/ui/icons.rs)); no usar emojis en la interfaz.
+6. Prueba automática sin interfaz: `PUQUICHU_SMOKE_TEST=1 ./target/release/puquichu`.
 
 ---
 
 ## 🙏 Agradecimientos
 
-Creado por **[LUISFTEC](https://github.com/LUISFTEC)**. Gracias a **Claude** (asistente de inteligencia artificial de Anthropic) por la ayuda en el diseño y la programación.
+Creado por **[LUISFTEC](https://github.com/LUISFTEC)**.
 
-Construido sobre [PyQt6](https://www.riverbankcomputing.com/software/pyqt/), [yt-dlp](https://github.com/yt-dlp/yt-dlp) y la API pública de [Deezer](https://developers.deezer.com/).
+Construido sobre [Rust](https://www.rust-lang.org/), [iced](https://iced.rs/), [Symphonia](https://github.com/pdeljanov/Symphonia), [yt-dlp](https://github.com/yt-dlp/yt-dlp) y la API pública de [Deezer](https://developers.deezer.com/).
