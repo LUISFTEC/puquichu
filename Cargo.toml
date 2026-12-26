@@ -1,6 +1,6 @@
 [package]
 name = "puquichu"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2021"
 description = "Reproductor de música nativo de escritorio (local primero + instantáneo en línea)"
 license = "GPL-3.0-or-later"
@@ -67,6 +67,9 @@ windows-sys = { version = "0.59", features = [
 
 [target.'cfg(not(any(target_os = "linux", target_os = "windows")))'.dependencies]
 cpal = "0.15"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3

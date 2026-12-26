@@ -33,6 +33,10 @@ Tu música se guarda en **~/Música/Puquichu** y tu biblioteca en **~/.local/sha
 
 ---
 
+## ✨ Novedades de la 2.0.1
+
+- 🪟 **Ícono nativo de Windows incrustado en `Puquichu.exe`**: ahora aparece el ícono de Puquichu en el Escritorio, el menú Inicio, el Explorador de archivos y la barra de tareas.
+
 ## ✨ Novedades de la 2.0 (Reescritura completa en Rust 🦀)
 
 - 🪶 **Consumo de RAM reducido drásticamente (~68% menos RAM total y ~83% menos heap privado)**:

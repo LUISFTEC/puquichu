@@ -1,8 +1,8 @@
 ; Instalador de Puquichu para Windows (Inno Setup 6)
-; Compilar con: iscc /DAppVersion=1.3.0 packaging\windows\puquichu.iss
+; Compilar con: iscc /DAppVersion=2.0.1 packaging\windows\puquichu.iss
 
 #ifndef AppVersion
-  #define AppVersion "1.3.0"
+  #define AppVersion "2.0.1"
 #endif
 
 #ifndef SourceDir
@@ -48,8 +48,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\Puquichu"; Filename: "{app}\Puquichu.exe"
-Name: "{autodesktop}\Puquichu"; Filename: "{app}\Puquichu.exe"; Tasks: desktopicon
+Name: "{autoprograms}\Puquichu"; Filename: "{app}\Puquichu.exe"; IconFilename: "{app}\assets\puquichu.ico"
+Name: "{autodesktop}\Puquichu"; Filename: "{app}\Puquichu.exe"; IconFilename: "{app}\assets\puquichu.ico"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\Puquichu.exe"; Description: "{cm:LaunchProgram,Puquichu}"; Flags: nowait postinstall skipifsilent
