@@ -6,7 +6,7 @@
 > **ichu** (quechua): el pasto de la puna, dorado en la temporada seca.
 > Los colores de la app son esas dos estaciones del campo andino.
 
-Hecho con **Python + PyQt6 (QtMultimedia) + SQLite + yt-dlp**. Es una aplicación nativa de escritorio (no es una app web).
+Hecho en **Rust nativo** (`iced` + `tiny-skia` + `symphonia` + SQLite + `yt-dlp` bajo demanda). Es una aplicación 100% nativa de escritorio (no es web ni Electron/WebView) diseñada para consumir mínima memoria RAM (~53 MB RSS).
 
 ---
 
@@ -63,34 +63,27 @@ Para desinstalar: desde *Configuración → Aplicaciones* (tu música y tu bibli
 
 ---
 
-## 🛠️ Instalar desde el código (desarrolladores)
+## 🛠️ Compilar desde el código (desarrolladores)
 
 ```bash
-sudo apt install ffmpeg libnotify-bin python3-venv
+sudo apt install ffmpeg libpulse-dev libfontconfig1-dev libxkbcommon-dev pkg-config yt-dlp
 git clone https://github.com/LUISFTEC/puquichu.git puquichu
 cd puquichu
-python3 -m venv venv
-venv/bin/pip install -r requirements.txt
-venv/bin/python3 app.py
+cargo run --release
 ```
 
-### Armar el instalador .deb
+### Armar el instalador .deb (Linux)
 ```bash
-python3 -m venv build-venv
-build-venv/bin/pip install -r requirements.txt pyinstaller
-PYTHON=build-venv/bin/python packaging/linux/build-deb.sh   # -> build/puquichu_<versión>_amd64.deb
+packaging/linux/build-deb.sh   # -> build/puquichu_<versión>_amd64.deb (~8 MB)
 ```
 
 ### Armar el instalador .exe (Windows)
 ```powershell
-python -m venv build-venv
-build-venv\Scripts\pip install -r requirements.txt pyinstaller
-$env:PYTHON = "build-venv\Scripts\python.exe"
 powershell -ExecutionPolicy Bypass -File packaging\windows\build-windows.ps1   # -> build\Puquichu-<versión>-Setup.exe
 ```
 
-Al publicar una versión (`git tag v1.3.0 && git push origin v1.3.0`), GitHub Actions
-(`.github/workflows/instaladores.yml`) arma y prueba el `.deb` (Ubuntu 22.04 y 24.04) y el `.exe`
+Al publicar una versión (`git tag v2.0.0 && git push origin v2.0.0`), GitHub Actions
+(`.github/workflows/instaladores.yml`) compila y prueba el `.deb` (Ubuntu 22.04 y 24.04) y el `.exe`
 (Windows 64 bits), y los publica en *Releases* con las notas de `packaging/notas-de-version.md`.
 
 ---
@@ -113,17 +106,16 @@ Al publicar una versión (`git tag v1.3.0 && git push origin v1.3.0`), GitHub Ac
 
 ## 🗂️ Estructura del proyecto
 
-| Archivo | Contenido |
+| Archivo / Carpeta | Contenido |
 |---|---|
-| `app.py` | Ventana principal (`PuquichuApp`): páginas, reproductor, cola, búsqueda, escuchar en línea, guardado, atajos, sesión. |
-| `core.py` | Lógica sin interfaz: configuración, base de datos y migraciones, detección de género, organización de archivos y los hilos de trabajo (`SearchDownloadWorker`, `YouTubeSearchWorker`, `OnlinePlayWorker`, `ChartWorker`, `ArtistTopWorker`). |
-| `theme.py` | Sistema de diseño: paleta de estaciones (`SEASONS`, `C`), iconos vectoriales (`draw_icon`), logo, carátulas y hoja de estilos (`build_qss`). |
-| `widgets.py` | Componentes dibujados a mano: barra de título, tarjetas, filas de resultados, tabla de biblioteca, diálogos, avisos, interruptores, barra deslizante. |
-| `player.py` | Motor de audio (QtMultimedia): reproduce archivos y enlaces en línea. |
-| `mpris.py` | Integración MPRIS2 por D-Bus (Linux). |
-| `winmedia.py` | Teclas multimedia globales en Windows (Win32). |
+| `Cargo.toml` / `src/main.rs` | Punto de entrada, configuración del renderer ligero (`tiny-skia`) y prueba automática (`PUQUICHU_SMOKE_TEST`). |
+| `src/config.rs`, `src/db.rs`, `src/genre.rs` | Configuración (`settings.json`), base de datos SQLite (`puquichu.db`) con migraciones, clasificador de géneros y organización de carpetas. |
+| `src/audio/` | Motor de audio nativo en Rust (`symphonia` + `symphonia-opus`, PulseAudio/PipeWire en Linux, WASAPI en Windows, puente `ffmpeg` para streams HTTPS). |
+| `src/services/` | Búsqueda/stream/descargas con `yt-dlp` bajo demanda (0 MB en reposo) y rankings/top de artistas de Deezer. |
+| `src/platform/` | MPRIS2 por D-Bus en Linux, teclas multimedia globales Win32 en Windows y notificaciones de escritorio. |
+| `src/ui/` | Interfaz nativa `iced` (paletas Puquy/Ichu, íconos SVG, caché LRU de carátulas, todas las páginas, popups y diálogos). |
 | `assets/` | Íconos de la aplicación (`.png` y `.ico`). |
-| `packaging/` | Receta de PyInstaller, scripts de `.deb` (Linux) y `.exe` (Windows / Inno Setup), y notas de versión. |
+| `packaging/` | Scripts de `.deb` (Linux), `.exe` (Windows / Inno Setup) y notas de versión. |
 
 Datos del usuario (no se suben a git): `settings.json` (preferencias), `puquichu.db` (biblioteca SQLite) y la música en subcarpetas por género.
 En la app instalada viven en `~/.local/share/puquichu/` y `~/Música/Puquichu/`; si ejecutas desde el código y ya existen junto a `app.py`, se usan ahí (modo portable).

@@ -25,6 +25,9 @@ jobs:
       - name: Toolchain Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Caché de Rust
+        uses: Swatinem/rust-cache@v2
+
       - name: Pruebas unitarias
         run: cargo test
 
@@ -80,6 +83,9 @@ jobs:
 
       - name: Toolchain Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Caché de Rust
+        uses: Swatinem/rust-cache@v2
 
       - name: Asegurar Inno Setup 6
         shell: pwsh
