@@ -22,3 +22,10 @@ build-venv/
 
 # Motor de descargas actualizado desde la app
 yt-dlp-actualizado.zip
+yt-dlp
+yt-dlp.exe
+
+# Rust
+/target/
+puquichu.db-wal
+puquichu.db-shm

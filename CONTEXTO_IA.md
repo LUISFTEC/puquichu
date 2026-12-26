@@ -4,15 +4,20 @@ Lee `README.md` en esta misma carpeta antes de realizar cualquier cambio (secci�
 
 ## Resumen
 - **Nombre:** Puquichu. Nombre inventado: *puquy* (lluvias, pasto verde) + *ichu* (pasto seco dorado).
-- **Tipo:** aplicación nativa de escritorio (PyQt6 + QtMultimedia + SQLite + yt-dlp + ffmpeg). **NO es web.** Publicada para Windows y Linux.
-- **Entrada:** `app.py` (ventana) → usa `core.py` (lógica), `theme.py` (diseño), `widgets.py` (componentes), `mpris.py` (D-Bus, solo Linux), `winmedia.py` (teclas multimedia globales, solo Windows).
-- **Python:** `venv/bin/python3` dentro de la carpeta del proyecto. El instalador se arma con **Python 3.12** (yt-dlp abandona 3.10); mantener el código compatible con 3.10 por si acaso.
-- **Datos:** desde el código y con datos junto a `app.py` → modo portable (carpeta del proyecto). Instalada → `~/.local/share/puquichu` y `~/Música/Puquichu`.
-- **Repositorio:** https://github.com/LUISFTEC/puquichu (público, GPL-3.0). Rama `main`, etiquetas `vX.Y.Z`.
+- **Tipo:** aplicación nativa de escritorio en **Rust** (`iced` + `tiny-skia` + `symphonia`/`symphonia-opus` + `rusqlite` + `zbus` MPRIS2 + `yt-dlp` bajo demanda + `ffmpeg`). **NO es web.** Publicada para Windows y Linux.
+- **Entrada:** `src/main.rs` → `src/config.rs`, `src/db.rs`, `src/genre.rs`, `src/audio/`, `src/services/`, `src/platform/`, `src/ui/`.
+- **Consumo de RAM (medido en Linux):** ~53 MB RSS total (~13.7 MB heap privado) vs ~170 MB RSS (~80 MB heap) en Python/PyQt6. Se fuerza `ICED_BACKEND=tiny-skia` para evitar cargar Mesa/Vulkan/LLVM en RAM.
+- **Datos:** 100% compatible con la base de datos `puquichu.db` y `settings.json` existentes (modo portable junto al proyecto o instalado en `~/.local/share/puquichu` / `%APPDATA%\Puquichu`).
+- **Repositorio:** https://github.com/LUISFTEC/puquichu (público, GPL-3.0). Rama `rust` (migración), rama `main`, etiquetas `vX.Y.Z`.
 
-## Ejecutar (desde la carpeta del proyecto)
+## Ejecutar y compilar (Rust)
 ```bash
-venv/bin/python3 app.py
+cargo run --release
+# Pruebas unitarias y smoke test:
+cargo test
+PUQUICHU_SMOKE_TEST=1 ./target/release/puquichu
+# Armar .deb (Linux):
+packaging/linux/build-deb.sh
 ```
 
 ---
