@@ -158,8 +158,10 @@ jobs:
         shell: pwsh
         run: |
           $ff = Join-Path $env:LOCALAPPDATA "Programs\Puquichu\ffmpeg\ffmpeg.exe"
-          & $ff -version | Select-Object -First 2
-          if ($LASTEXITCODE -ne 0) { throw "ffmpeg incluido falló" }
+          $out = & $ff -version 2>&1
+          $code = $LASTEXITCODE
+          $out | Select-Object -First 2
+          if ($code -ne 0) { throw "ffmpeg incluido falló con código $code" }
 
       - name: Arrancar la app instalada y probar audio, DB y motor
         shell: pwsh
@@ -170,9 +172,11 @@ jobs:
           Remove-Item -Force -ErrorAction SilentlyContinue $log
 
           # Quitar cualquier ffmpeg del PATH del runner para probar que Puquichu usa el suyo incluido
-          $cleanPath = ($env:PATH -split ';' | Where-Object { $_ -and -not (Test-Path (Join-Path $_ "ffmpeg.exe")) }) -join ';'
+          $cleanPath = ($env:PATH -split ';' | Where-Object {
+            $dir = $_.Trim().Trim('"')
+            $dir -and -not (Test-Path (Join-Path $dir "ffmpeg.exe"))
+          }) -join ';'
           $env:PATH = $cleanPath
-          $env:QT_QPA_PLATFORM = "offscreen"
           $env:PUQUICHU_SMOKE_TEST = "red"
           $env:PUQUICHU_SMOKE_LOG = $log
 
