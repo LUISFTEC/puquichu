@@ -4,13 +4,14 @@ use crate::config::{APP_ID, APP_NAME};
 use crate::platform::{MediaCommand, MediaState};
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex};
+use tokio::sync::broadcast;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 use zbus::{interface, object_server::SignalEmitter};
 
 const OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
 
 struct MprisRoot {
-    cmd_tx: mpsc::Sender<MediaCommand>,
+    cmd_tx: broadcast::Sender<MediaCommand>,
 }
 
 #[interface(name = "org.mpris.MediaPlayer2")]
@@ -67,7 +68,7 @@ impl MprisRoot {
 
 struct MprisPlayer {
     state: Arc<Mutex<MediaState>>,
-    cmd_tx: mpsc::Sender<MediaCommand>,
+    cmd_tx: broadcast::Sender<MediaCommand>,
 }
 
 impl MprisPlayer {
@@ -240,7 +241,7 @@ impl MprisPlayer {
 
 pub fn spawn_mpris(
     state: Arc<Mutex<MediaState>>,
-    cmd_tx: mpsc::Sender<MediaCommand>,
+    cmd_tx: broadcast::Sender<MediaCommand>,
 ) -> (Option<tokio::sync::mpsc::UnboundedSender<()>>, bool) {
     let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let (ready_tx, ready_rx) = mpsc::channel::<bool>();

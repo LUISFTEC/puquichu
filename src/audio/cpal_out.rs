@@ -4,14 +4,17 @@ use crate::audio::{AudioDevice, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_BUFFER_SAMPLES: usize = OUTPUT_SAMPLE_RATE as usize * OUTPUT_CHANNELS / 4; // ~250 ms
+const STALL_TIMEOUT: Duration = Duration::from_millis(1500);
 
 pub struct CpalSink {
-    _stream: Stream,
+    stream: Stream,
     queue: Arc<(Mutex<VecDeque<f32>>, Condvar)>,
+    failed: Arc<AtomicBool>,
 }
 
 impl CpalSink {
@@ -45,12 +48,17 @@ impl CpalSink {
             Mutex::new(VecDeque::<f32>::with_capacity(MAX_BUFFER_SAMPLES)),
             Condvar::new(),
         ));
+        let failed = Arc::new(AtomicBool::new(false));
         let q_cb = Arc::clone(&queue);
+        let failed_cb = Arc::clone(&failed);
+        let q_err = Arc::clone(&queue);
         let ratio = OUTPUT_SAMPLE_RATE as f64 / sample_rate as f64;
         let mut resampler = StreamResampler::new(ratio);
 
-        let err_fn = |err| {
+        let err_fn = move |err| {
             eprintln!("Error en flujo cpal: {err}");
+            failed_cb.store(true, Ordering::SeqCst);
+            q_err.1.notify_all();
         };
 
         let stream = match default_cfg.sample_format() {
@@ -58,7 +66,7 @@ impl CpalSink {
                 .build_output_stream(
                     &config,
                     move |data: &mut [f32], _| {
-                        fill_output_f32(&q_cb, data, channels as usize, &mut resampler);
+                        fill_output(&q_cb, data, channels as usize, &mut resampler, |s| s);
                     },
                     err_fn,
                     None,
@@ -68,11 +76,33 @@ impl CpalSink {
                 .build_output_stream(
                     &config,
                     move |data: &mut [i16], _| {
-                        let mut tmp = vec![0.0_f32; data.len()];
-                        fill_output_f32(&q_cb, &mut tmp, channels as usize, &mut resampler);
-                        for (o, &s) in data.iter_mut().zip(tmp.iter()) {
-                            *o = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                        }
+                        fill_output(&q_cb, data, channels as usize, &mut resampler, |s| {
+                            (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
+                        });
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("No se pudo abrir flujo de audio: {e}"))?,
+            SampleFormat::U16 => device
+                .build_output_stream(
+                    &config,
+                    move |data: &mut [u16], _| {
+                        fill_output(&q_cb, data, channels as usize, &mut resampler, |s| {
+                            ((s.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32) as u16
+                        });
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("No se pudo abrir flujo de audio: {e}"))?,
+            SampleFormat::I32 => device
+                .build_output_stream(
+                    &config,
+                    move |data: &mut [i32], _| {
+                        fill_output(&q_cb, data, channels as usize, &mut resampler, |s| {
+                            (s.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32
+                        });
                     },
                     err_fn,
                     None,
@@ -88,15 +118,23 @@ impl CpalSink {
             .map_err(|e| format!("No se pudo iniciar reproducción: {e}"))?;
 
         Ok(Self {
-            _stream: stream,
+            stream,
             queue,
+            failed,
         })
     }
 
     pub fn write(&mut self, samples: &[f32]) -> Result<(), String> {
+        if self.failed.load(Ordering::Relaxed) {
+            return Err("El dispositivo de audio se desconectó.".to_string());
+        }
         let (lock, cvar) = &*self.queue;
         let mut guard = lock.lock().map_err(|_| "Audio lock poisoned".to_string())?;
+        let wait_start = Instant::now();
         while guard.len() > MAX_BUFFER_SAMPLES {
+            if self.failed.load(Ordering::Relaxed) || wait_start.elapsed() >= STALL_TIMEOUT {
+                return Err("Dispositivo de audio desconectado o sin respuesta.".to_string());
+            }
             let (g, _) = cvar
                 .wait_timeout(guard, Duration::from_millis(20))
                 .map_err(|_| "Audio condvar error".to_string())?;
@@ -114,9 +152,21 @@ impl CpalSink {
         }
     }
 
+    pub fn pause(&self) {
+        let _ = self.stream.pause();
+        self.flush();
+    }
+
+    pub fn resume(&self) {
+        let _ = self.stream.play();
+    }
+
     pub fn drain(&self) {
         let (lock, _) = &*self.queue;
         for _ in 0..40 {
+            if self.failed.load(Ordering::Relaxed) {
+                break;
+            }
             let empty = lock.lock().map(|g| g.is_empty()).unwrap_or(true);
             if empty {
                 break;
@@ -183,26 +233,31 @@ impl StreamResampler {
     }
 }
 
-fn fill_output_f32(
+fn fill_output<T, F>(
     queue: &Arc<(Mutex<VecDeque<f32>>, Condvar)>,
-    out: &mut [f32],
+    out: &mut [T],
     out_channels: usize,
     resampler: &mut StreamResampler,
-) {
+    convert: F,
+) where
+    T: Copy,
+    F: Fn(f32) -> T,
+{
+    let zero = convert(0.0);
     let (lock, cvar) = &**queue;
     let Ok(mut guard) = lock.lock() else {
-        out.fill(0.0);
+        out.fill(zero);
         return;
     };
     for frame in out.chunks_mut(out_channels) {
         let [l, r] = resampler.next_frame(&mut guard);
         if out_channels == 1 {
-            frame[0] = (l + r) * 0.5;
+            frame[0] = convert((l + r) * 0.5);
         } else {
-            frame[0] = l;
-            frame[1] = r;
+            frame[0] = convert(l);
+            frame[1] = convert(r);
             for ch in frame.iter_mut().skip(2) {
-                *ch = 0.0;
+                *ch = zero;
             }
         }
     }

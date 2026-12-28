@@ -13,7 +13,8 @@ use crate::db::Song;
 use crate::genre::display_title;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::broadcast;
 
 #[derive(Debug, Clone)]
 pub enum MediaCommand {
@@ -133,9 +134,30 @@ fn path_to_file_uri(path: &str) -> String {
     }
 }
 
+fn media_bus() -> &'static broadcast::Sender<MediaCommand> {
+    static BUS: OnceLock<broadcast::Sender<MediaCommand>> = OnceLock::new();
+    BUS.get_or_init(|| {
+        let (tx, _) = broadcast::channel(32);
+        tx
+    })
+}
+
+/// Stream reactivo (0% CPU en reposo, 0 ms de latencia) para suscripciones de iced.
+pub fn media_command_stream() -> impl iced::futures::Stream<Item = MediaCommand> {
+    let rx = media_bus().subscribe();
+    iced::futures::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(cmd) => return Some((cmd, rx)),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    })
+}
+
 pub struct PlatformMedia {
     state: Arc<Mutex<MediaState>>,
-    rx: mpsc::Receiver<MediaCommand>,
     pub active: bool,
     #[cfg(target_os = "linux")]
     notify_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
@@ -144,14 +166,13 @@ pub struct PlatformMedia {
 impl PlatformMedia {
     pub fn start() -> Self {
         let state = Arc::new(Mutex::new(MediaState::default()));
-        let (tx, rx) = mpsc::channel::<MediaCommand>();
+        let tx = media_bus().clone();
 
         #[cfg(target_os = "linux")]
         {
             let (notify_tx, active) = mpris::spawn_mpris(Arc::clone(&state), tx);
             Self {
                 state,
-                rx,
                 active,
                 notify_tx,
             }
@@ -159,14 +180,13 @@ impl PlatformMedia {
         #[cfg(target_os = "windows")]
         {
             let active = winmedia::spawn_win_media_keys(tx);
-            Self { state, rx, active }
+            Self { state, active }
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let _ = tx;
             Self {
                 state,
-                rx,
                 active: false,
             }
         }
@@ -180,14 +200,6 @@ impl PlatformMedia {
         if let Some(ref tx) = self.notify_tx {
             let _ = tx.send(());
         }
-    }
-
-    pub fn poll_commands(&self) -> Vec<MediaCommand> {
-        let mut cmds = Vec::new();
-        while let Ok(c) = self.rx.try_recv() {
-            cmds.push(c);
-        }
-        cmds
     }
 }
 

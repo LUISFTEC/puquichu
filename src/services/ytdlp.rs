@@ -194,7 +194,7 @@ pub fn search_youtube(query: &str, max_results: usize) -> Result<Vec<YtResult>, 
     });
 
     let mut results = Vec::with_capacity(entries.len());
-    for (entry, thumb) in entries.into_iter().zip(thumbs.into_iter()) {
+    for (entry, thumb) in entries.into_iter().zip(thumbs) {
         let vid = entry
             .get("id")
             .and_then(|v| v.as_str())
@@ -523,6 +523,17 @@ where
     let pct_re = Regex::new(r"\[download\]\s+(\d+(?:\.\d+)?)%").unwrap();
     let mut info_json_path: Option<PathBuf> = None;
 
+    // Leer stderr en paralelo para evitar deadlocks si el buffer del pipe se llena
+    let stderr_pipe = child.stderr.take();
+    let stderr_handle = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut err) = stderr_pipe {
+            use std::io::Read;
+            let _ = err.read_to_string(&mut s);
+        }
+        s
+    });
+
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
@@ -541,12 +552,8 @@ where
     }
 
     let status = child.wait().map_err(|e| e.to_string())?;
+    let err_msg = stderr_handle.join().unwrap_or_default();
     if !status.success() {
-        let mut err_msg = String::new();
-        if let Some(mut stderr) = child.stderr.take() {
-            use std::io::Read;
-            let _ = stderr.read_to_string(&mut err_msg);
-        }
         return Err(if err_msg.trim().is_empty() {
             "Error al descargar la canción.".to_string()
         } else {
@@ -695,15 +702,15 @@ where
         }
     }
 
-    db::upsert_downloaded_song(
-        &title,
-        &artist,
-        &genre,
-        &job.query,
-        &final_path.to_string_lossy(),
-        &thumb_local,
+    db::upsert_downloaded_song(&db::DownloadedSongInput {
+        title: &title,
+        artist: &artist,
+        genre: &genre,
+        search_term: &job.query,
+        file_path: &final_path.to_string_lossy(),
+        thumbnail_path: &thumb_local,
         duration,
-        &vid_id,
-        job.favorite,
-    )
+        source_id: &vid_id,
+        favorite: job.favorite,
+    })
 }

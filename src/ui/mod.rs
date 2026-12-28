@@ -14,11 +14,12 @@ use crate::services::deezer::{self, ChartTrack};
 use crate::services::ytdlp::{self, DownloadJob, OnlineItem, YtResult};
 use crate::ui::icons::{icon_svg, Icon};
 use crate::ui::theme::{app_theme, Palette, Season};
+use iced::event;
 use iced::keyboard::{self, key::Named, Key, Modifiers};
 use iced::widget::{
     button, column, container, mouse_area, row, stack, text, text_input, Space,
 };
-use iced::{Alignment, Element, Length, Subscription, Task, Theme};
+use iced::{Alignment, Element, Event, Length, Subscription, Task, Theme};
 use rand::seq::SliceRandom;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -177,13 +178,15 @@ pub enum ActiveDialog {
 #[derive(Debug, Clone)]
 pub enum Message {
     // Ventana y ciclo
+    Noop,
     Tick,
+    PlatformMediaCmd(MediaCommand),
     WindowDrag,
     WindowMinimize,
     WindowToggleMaximize,
     WindowClose,
     WindowMaximizedChecked(bool),
-    KeyPressed(Key, Modifiers),
+    KeyPressed(Key, Modifiers, bool),
     WarmupDone(Option<String>),
 
     // Navegación
@@ -197,13 +200,17 @@ pub enum Message {
     SearchInputChanged(String),
     SubmitSearch,
     CloseResults,
-    SearchFinished(String, Vec<Song>, Result<Vec<YtResult>, String>),
+    SearchFinished(String, Result<Vec<YtResult>, String>),
 
-    // Reproducción
+    // Reproducción (por índice -> 0 clones en view())
     PlayLocalSong(i64),
+    PlayLibraryIndex(usize),
+    PlayTopIndex(usize),
+    PlayRecentIndex(usize),
+    PlayArtistLocalIndex(usize),
+    PlayChartIndex(String, usize),
     PlayFromList(Vec<PlayEntry>, usize),
     PlayYtResult(YtResult),
-    PlayChartTrack(ChartTrack, Vec<ChartTrack>, usize),
     OnlineResolved(u64, Result<(OnlineItem, String), String>),
     TogglePlayPause,
     NextSong,
@@ -212,6 +219,7 @@ pub enum Message {
     SeekChanged(f32),
     SeekReleased,
     VolumeChanged(f32),
+    VolumeReleased,
     ToggleMute,
     ToggleShuffle,
     ToggleLoop,
@@ -251,6 +259,7 @@ pub enum Message {
 
     // Popups y diálogos
     TogglePopup(ActivePopup),
+    AudioDevicesLoaded(Vec<AudioDevice>),
     ClosePopup,
     CloseDialog,
     SelectAudioDevice(String, String),
@@ -269,11 +278,14 @@ pub enum Message {
     DownloadDirChosen(Option<String>),
     OpenDownloadDir,
     TriggerReorganize,
+    ReorganizeFinished(Result<usize, String>),
     ImportMusicFolder,
     ImportFolderChosen(Option<String>),
+    ImportFinished(Result<usize, String>),
     UpdateYtDlp,
     YtDlpUpdated(Result<String, String>),
     CheckMissingFiles,
+    MissingFilesChecked(Result<Vec<(i64, String, String)>, String>),
     RemoveMissingFiles(Vec<i64>),
 }
 
@@ -286,9 +298,15 @@ pub struct PuquichuApp {
     pub prev_page: Page,
     pub is_maximized: bool,
 
-    // Datos
+    // Datos y vistas cacheadas (evitan reordenar/clonar/stat() en cada frame)
     pub all_songs: Vec<Song>,
+    pub cached_library: Vec<Song>,
+    pub cached_top_songs: Vec<Song>,
+    pub cached_recent_songs: Vec<Song>,
+    pub cached_genre_counts: HashMap<String, usize>,
+    pub cached_lib_index: Vec<(i64, String, String)>,
     pub current_song: Option<Song>,
+    pub current_stream_url: Option<String>,
     pub media_loaded: bool,
     pub resume_ms: u64,
     pub position_ms: u64,
@@ -302,7 +320,6 @@ pub struct PuquichuApp {
     pub context_pos: isize,
     pub up_next: Vec<i64>,
     pub history: Vec<i64>,
-    pub auto_skips: usize,
 
     // Temporizador sueño
     pub sleep_deadline: Option<Instant>,
@@ -382,7 +399,13 @@ impl PuquichuApp {
             prev_page: Page::Home,
             is_maximized: false,
             all_songs,
+            cached_library: Vec::new(),
+            cached_top_songs: Vec::new(),
+            cached_recent_songs: Vec::new(),
+            cached_genre_counts: HashMap::new(),
+            cached_lib_index: Vec::new(),
             current_song: None,
+            current_stream_url: None,
             media_loaded: false,
             resume_ms: 0,
             position_ms: 0,
@@ -394,7 +417,6 @@ impl PuquichuApp {
             context_pos: -1,
             up_next: Vec::new(),
             history: Vec::new(),
-            auto_skips: 0,
             sleep_deadline: None,
             sleep_end_of_track: false,
             search_query: String::new(),
@@ -438,6 +460,7 @@ impl PuquichuApp {
             toast: None,
         };
 
+        app.rebuild_song_caches();
         app.restore_session();
 
         let dl_dir = app.settings.download_dir.clone();
@@ -475,9 +498,36 @@ impl PuquichuApp {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let tick = iced::time::every(Duration::from_millis(250)).map(|_| Message::Tick);
-        let keys = keyboard::on_key_press(|key, mods| Some(Message::KeyPressed(key, mods)));
-        Subscription::batch([tick, keys])
+        let mut subs = vec![
+            iced::window::close_requests().map(|_| Message::WindowClose),
+            Subscription::run(platform::media_command_stream).map(Message::PlatformMediaCmd),
+            event::listen_with(|ev, status, _| {
+                if let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = ev {
+                    let captured = status == event::Status::Captured;
+                    // Siempre dejar pasar atajos con Ctrl/Shift o Escape; las teclas simples solo si ningún input las capturó
+                    if !captured
+                        || modifiers.control()
+                        || modifiers.shift()
+                        || matches!(key, Key::Named(Named::Escape))
+                    {
+                        return Some(Message::KeyPressed(key, modifiers, captured));
+                    }
+                }
+                None
+            }),
+        ];
+
+        // Activar el temporizador de 250 ms SOLO cuando hay actividad (0% CPU en reposo)
+        let needs_tick = self.player.is_playing()
+            || self.last_status == "Playing"
+            || self.toast.is_some()
+            || self.current_download.is_some()
+            || self.sleep_deadline.is_some();
+        if needs_tick {
+            subs.push(iced::time::every(Duration::from_millis(250)).map(|_| Message::Tick));
+        }
+
+        Subscription::batch(subs)
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
@@ -500,6 +550,91 @@ impl PuquichuApp {
                 }
             }
         }
+        self.rebuild_song_caches();
+    }
+
+    fn rebuild_song_caches(&mut self) {
+        // Top 10 más escuchadas (sidebar)
+        let mut top = self.all_songs.clone();
+        top.sort_by(|a, b| {
+            b.play_count
+                .cmp(&a.play_count)
+                .then(b.last_played.cmp(&a.last_played))
+        });
+        top.truncate(10);
+        self.cached_top_songs = top;
+
+        // Top 14 escuchadas recientemente (home)
+        let mut recent = self.all_songs.clone();
+        recent.sort_by(|a, b| b.last_played.cmp(&a.last_played));
+        recent.truncate(14);
+        self.cached_recent_songs = recent;
+
+        // Conteo por género e índice en memoria de canciones locales existentes (evita stat() en view())
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut index = Vec::with_capacity(self.all_songs.len());
+        for s in &self.all_songs {
+            *counts.entry(s.genre.clone()).or_insert(0) += 1;
+            if !s.file_path.is_empty() && Path::new(&s.file_path).exists() {
+                index.push((s.id, s.title.to_lowercase(), s.artist.to_lowercase()));
+            }
+        }
+        self.cached_genre_counts = counts;
+        self.cached_lib_index = index;
+
+        self.rebuild_library_cache();
+    }
+
+    fn rebuild_library_cache(&mut self) {
+        let needle = norm_text(self.lib_filter.trim());
+        let mut list: Vec<Song> = self
+            .all_songs
+            .iter()
+            .filter(|s| {
+                if self.selected_genre == FAV_FILTER {
+                    if !s.favorite {
+                        return false;
+                    }
+                } else if self.selected_genre != "Todos" && s.genre != self.selected_genre {
+                    return false;
+                }
+                if !needle.is_empty() {
+                    let hay = norm_text(&format!("{} {} {}", s.title, s.artist, s.genre));
+                    if !hay.contains(&needle) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+
+        match self.lib_sort {
+            SortMode::MostPlayed => {
+                list.sort_by(|a, b| {
+                    b.play_count
+                        .cmp(&a.play_count)
+                        .then(b.last_played.cmp(&a.last_played))
+                });
+            }
+            SortMode::RecentlyPlayed => {
+                list.sort_by(|a, b| b.last_played.cmp(&a.last_played));
+            }
+            SortMode::RecentlyAdded => {
+                list.sort_by(|a, b| b.added_at.cmp(&a.added_at).then(b.id.cmp(&a.id)));
+            }
+            SortMode::ByGenre => {
+                list.sort_by(|a, b| {
+                    a.genre
+                        .cmp(&b.genre)
+                        .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                });
+            }
+            SortMode::TitleAZ => {
+                list.sort_by_key(|a| a.title.to_lowercase());
+            }
+        }
+        self.cached_library = list;
     }
 
     fn restore_session(&mut self) {
@@ -552,51 +687,8 @@ impl PuquichuApp {
         self.platform_media.update_state(st);
     }
 
-    pub fn filtered_library(&self) -> Vec<Song> {
-        let needle = norm_text(self.lib_filter.trim());
-        let mut list: Vec<Song> = self
-            .all_songs
-            .iter()
-            .filter(|s| {
-                if self.selected_genre == FAV_FILTER {
-                    if !s.favorite {
-                        return false;
-                    }
-                } else if self.selected_genre != "Todos" && s.genre != self.selected_genre {
-                    return false;
-                }
-                if !needle.is_empty() {
-                    let hay = norm_text(&format!("{} {} {}", s.title, s.artist, s.genre));
-                    if !hay.contains(&needle) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .cloned()
-            .collect();
-
-        match self.lib_sort {
-            SortMode::MostPlayed => {
-                list.sort_by(|a, b| b.play_count.cmp(&a.play_count).then(b.last_played.cmp(&a.last_played)));
-            }
-            SortMode::RecentlyPlayed => {
-                list.sort_by(|a, b| b.last_played.cmp(&a.last_played));
-            }
-            SortMode::RecentlyAdded => {
-                list.sort_by(|a, b| b.added_at.cmp(&a.added_at).then(b.id.cmp(&a.id)));
-            }
-            SortMode::ByGenre => {
-                list.sort_by(|a, b| a.genre.cmp(&b.genre).then(a.title.to_lowercase().cmp(&b.title.to_lowercase())));
-            }
-            SortMode::TitleAZ => {
-                list.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
-            }
-        }
-        list
-    }
-
-    pub fn match_in_library(&self, track: &ChartTrack) -> Option<Song> {
+    /// Comprueba en memoria (0 syscalls, 0 clones) si una pista de ranking ya está en la biblioteca.
+    pub fn match_in_library_id(&self, track: &ChartTrack) -> Option<i64> {
         let t = track
             .title
             .to_lowercase()
@@ -613,17 +705,57 @@ impl PuquichuApp {
             .unwrap_or("")
             .trim()
             .to_string();
-        if t.is_empty() {
+        if t.len() < 2 {
             return None;
         }
-        self.all_songs
+        self.cached_lib_index
             .iter()
-            .find(|s| {
-                let st = s.title.to_lowercase();
-                let sa = s.artist.to_lowercase();
-                st.contains(&t) && (sa.contains(&a) || st.contains(&a)) && Path::new(&s.file_path).exists()
-            })
-            .cloned()
+            .find(|(_, st, sa)| st.contains(&t) && (a.is_empty() || sa.contains(&a) || st.contains(&a)))
+            .map(|(id, _, _)| *id)
+    }
+
+    fn update_song_with_safe_move(
+        &mut self,
+        song_id: i64,
+        title: &str,
+        artist: &str,
+        new_genre: &str,
+    ) -> Result<Song, String> {
+        // Si es la canción en reproducción y va a moverse de carpeta, liberar primero el handle (crucial en Windows)
+        let is_current_moving = self.current_song.as_ref().is_some_and(|cur| {
+            cur.id == song_id
+                && !cur.is_stream
+                && self.media_loaded
+                && self.settings.organize_by_genre
+                && cur.genre != new_genre
+        });
+
+        let restore = if is_current_moving {
+            let was_playing = self.player.is_playing();
+            let pos = self.player.position_ms();
+            let dur = self.duration_ms;
+            self.player.stop();
+            Some((was_playing, pos, dur))
+        } else {
+            None
+        };
+
+        let res = db::update_song_info(song_id, title, artist, new_genre, &self.settings);
+
+        if let Some((was_playing, pos, dur)) = restore {
+            if let Ok(ref updated) = res {
+                self.player
+                    .load(updated.file_path.clone(), pos, was_playing, dur);
+                self.media_loaded = true;
+                self.position_ms = pos;
+                self.last_status = if was_playing { "Playing" } else { "Paused" }.to_string();
+            } else if let Some(ref cur) = self.current_song {
+                self.player
+                    .load(cur.file_path.clone(), pos, was_playing, dur);
+                self.media_loaded = true;
+            }
+        }
+        res
     }
 
     fn play_local_song(&mut self, song_id: i64, record_history: bool) -> Task<Message> {
@@ -652,7 +784,7 @@ impl PuquichuApp {
     fn start_local_playback(&mut self, song: Song, start_ms: u64) -> Task<Message> {
         self.play_token += 1;
         self.loading_online = false;
-        self.auto_skips = 0;
+        self.current_stream_url = None;
         let dur_ms = (song.duration.max(0) as u64) * 1000;
         self.player
             .load(song.file_path.clone(), start_ms, true, dur_ms);
@@ -755,10 +887,13 @@ impl PuquichuApp {
         if !self.context.is_empty() {
             return;
         }
-        let list = self.filtered_library();
-        self.context = list.iter().map(|s| PlayEntry::Local(s.id)).collect();
+        self.context = self
+            .cached_library
+            .iter()
+            .map(|s| PlayEntry::Local(s.id))
+            .collect();
         if let Some(ref cur) = self.current_song {
-            if let Some(idx) = list.iter().position(|s| s.id == cur.id) {
+            if let Some(idx) = self.cached_library.iter().position(|s| s.id == cur.id) {
                 self.context_pos = idx as isize;
             }
         }
@@ -905,6 +1040,8 @@ impl PuquichuApp {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Noop => Task::none(),
+            Message::PlatformMediaCmd(cmd) => self.handle_media_command(cmd),
             Message::Tick => {
                 // Expirar toast
                 if let Some((_, until)) = &self.toast {
@@ -918,12 +1055,7 @@ impl PuquichuApp {
                         self.download_pct = *p;
                     }
                 }
-                // Comandos MPRIS / Win32
-                let cmds = self.platform_media.poll_commands();
                 let mut tasks = Vec::new();
-                for cmd in cmds {
-                    tasks.push(self.handle_media_command(cmd));
-                }
 
                 // Estado de audio
                 let snap = self.player.poll_snapshot();
@@ -956,6 +1088,7 @@ impl PuquichuApp {
 
                 // Error del motor de audio
                 if let Some(err) = snap.error {
+                    self.media_loaded = false;
                     self.show_toast(format!("Audio: {}", truncate_str(&err, 72)));
                 }
 
@@ -963,21 +1096,37 @@ impl PuquichuApp {
                 if snap.ended {
                     if self.sleep_end_of_track {
                         self.sleep_end_of_track = false;
+                        self.media_loaded = false;
+                        self.resume_ms = 0;
+                        self.position_ms = 0;
                         self.show_toast("Temporizador: pausa al terminar la canción");
                     } else if self.settings.loop_enabled {
+                        let dur = self.duration_ms;
                         if let Some(ref cur) = self.current_song {
                             if !cur.file_path.is_empty() && Path::new(&cur.file_path).exists() {
-                                let path = cur.file_path.clone();
-                                let dur = self.duration_ms;
-                                self.player.load(path, 0, true, dur);
+                                self.player.load(cur.file_path.clone(), 0, true, dur);
+                                self.position_ms = 0;
+                            } else if let Some(ref url) = self.current_stream_url {
+                                self.player.load(url.clone(), 0, true, dur);
+                                self.position_ms = 0;
+                            } else {
+                                self.media_loaded = false;
+                                self.resume_ms = 0;
+                                self.position_ms = 0;
                             }
                         }
                     } else if self.settings.auto_next {
+                        self.media_loaded = false;
                         tasks.push(self.play_next(true));
+                    } else {
+                        // Permitir volver a reproducir desde 0:00 al pulsar Play
+                        self.media_loaded = false;
+                        self.resume_ms = 0;
+                        self.position_ms = 0;
                     }
                 }
 
-                let cur_status = if snap.playing {
+                let cur_status = if snap.playing || self.player.is_playing() {
                     "Playing"
                 } else if self.current_song.is_some() {
                     "Paused"
@@ -1022,7 +1171,7 @@ impl PuquichuApp {
                 iced::window::get_latest().and_then(iced::window::close)
             }
 
-            Message::KeyPressed(key, mods) => {
+            Message::KeyPressed(key, mods, captured) => {
                 if self.dialog_open() {
                     if matches!(key, Key::Named(Named::Escape)) {
                         self.dialog = ActiveDialog::None;
@@ -1039,11 +1188,13 @@ impl PuquichuApp {
                         Key::Named(Named::ArrowLeft) => return self.update(Message::PrevSong),
                         Key::Named(Named::ArrowUp) => {
                             let v = (self.player.volume() as i16 + 5).clamp(0, 100) as f32;
-                            return self.update(Message::VolumeChanged(v));
+                            let _ = self.update(Message::VolumeChanged(v));
+                            return self.update(Message::VolumeReleased);
                         }
                         Key::Named(Named::ArrowDown) => {
                             let v = (self.player.volume() as i16 - 5).clamp(0, 100) as f32;
-                            return self.update(Message::VolumeChanged(v));
+                            let _ = self.update(Message::VolumeChanged(v));
+                            return self.update(Message::VolumeReleased);
                         }
                         Key::Character("m") | Key::Character("M") => {
                             return self.update(Message::ToggleMute);
@@ -1068,7 +1219,7 @@ impl PuquichuApp {
                         Key::Character("5") => return self.update(Message::GoPage(Page::Settings)),
                         _ => {}
                     }
-                } else if mods.shift() {
+                } else if mods.shift() && !captured {
                     match key.as_ref() {
                         Key::Named(Named::ArrowRight) => {
                             return self.update(Message::SeekRelativeMs(10_000));
@@ -1087,11 +1238,8 @@ impl PuquichuApp {
                                 self.show_results = false;
                             }
                         }
-                        Key::Named(Named::Space) => {
-                            // Evitar interceptar espacio si el usuario escribe en el buscador o filtro
-                            if self.page != Page::Home && self.page != Page::Library {
-                                return self.update(Message::TogglePlayPause);
-                            }
+                        Key::Named(Named::Space) if !captured => {
+                            return self.update(Message::TogglePlayPause);
                         }
                         _ => {}
                     }
@@ -1122,7 +1270,10 @@ impl PuquichuApp {
             }
             Message::OpenLibraryGenre(g) => {
                 self.popup = ActivePopup::None;
-                self.selected_genre = g;
+                if self.selected_genre != g {
+                    self.selected_genre = g;
+                    self.rebuild_library_cache();
+                }
                 self.page = Page::Library;
                 Task::none()
             }
@@ -1170,35 +1321,28 @@ impl PuquichuApp {
                 self.show_results = true;
                 self.last_search_query = q.clone();
                 self.search_error = None;
-                self.search_local = db::search_local_songs(&q, 4);
+                self.search_local = db::search_songs_in_slice(&self.all_songs, &q, 4);
                 self.search_yt.clear();
                 let q_clone = q.clone();
                 Task::perform(
                     async move {
-                        let local = tokio::task::spawn_blocking({
-                            let q2 = q_clone.clone();
-                            move || db::search_local_songs(&q2, 4)
-                        })
-                        .await
-                        .unwrap_or_default();
                         let yt = tokio::task::spawn_blocking(move || ytdlp::search_youtube(&q_clone, 8))
                             .await
                             .unwrap_or_else(|e| Err(e.to_string()));
-                        (q, local, yt)
+                        (q, yt)
                     },
-                    |(q, loc, yt)| Message::SearchFinished(q, loc, yt),
+                    |(q, yt)| Message::SearchFinished(q, yt),
                 )
             }
             Message::CloseResults => {
                 self.show_results = false;
                 Task::none()
             }
-            Message::SearchFinished(q, local, yt_res) => {
+            Message::SearchFinished(q, yt_res) => {
                 if q != self.last_search_query {
                     return Task::none();
                 }
                 self.searching = false;
-                self.search_local = local;
                 match yt_res {
                     Ok(list) => {
                         self.search_yt = list;
@@ -1215,6 +1359,89 @@ impl PuquichuApp {
             Message::PlayLocalSong(id) => {
                 self.popup = ActivePopup::None;
                 self.play_local_song(id, true)
+            }
+            Message::PlayLibraryIndex(idx) => {
+                let entries: Vec<PlayEntry> = self
+                    .cached_library
+                    .iter()
+                    .map(|s| PlayEntry::Local(s.id))
+                    .collect();
+                self.update(Message::PlayFromList(entries, idx))
+            }
+            Message::PlayTopIndex(idx) => {
+                let entries: Vec<PlayEntry> = self
+                    .cached_top_songs
+                    .iter()
+                    .map(|s| PlayEntry::Local(s.id))
+                    .collect();
+                self.update(Message::PlayFromList(entries, idx))
+            }
+            Message::PlayRecentIndex(idx) => {
+                let entries: Vec<PlayEntry> = self
+                    .cached_recent_songs
+                    .iter()
+                    .map(|s| PlayEntry::Local(s.id))
+                    .collect();
+                self.update(Message::PlayFromList(entries, idx))
+            }
+            Message::PlayArtistLocalIndex(idx) => {
+                let entries: Vec<PlayEntry> = self
+                    .song_page_artist_local
+                    .iter()
+                    .map(|s| PlayEntry::Local(s.id))
+                    .collect();
+                self.update(Message::PlayFromList(entries, idx))
+            }
+            Message::PlayChartIndex(kind, idx) => {
+                let list_opt = if kind == "artist_top" {
+                    Some(self.artist_top_tracks.clone())
+                } else {
+                    self.charts.get(&kind).cloned()
+                };
+                let Some(list) = list_opt else {
+                    return Task::none();
+                };
+                let Some(track) = list.get(idx).cloned() else {
+                    return Task::none();
+                };
+                let entries: Vec<PlayEntry> = list
+                    .iter()
+                    .map(|t| {
+                        if let Some(local_id) = self.match_in_library_id(t) {
+                            PlayEntry::Local(local_id)
+                        } else {
+                            PlayEntry::Online(OnlineItem {
+                                id: String::new(),
+                                title: t.title.clone(),
+                                artist: t.artist.clone(),
+                                channel: String::new(),
+                                duration: t.duration,
+                                url: String::new(),
+                                thumb: String::new(),
+                                cover: t.cover.clone(),
+                                query: t.query.clone(),
+                            })
+                        }
+                    })
+                    .collect();
+                self.context = entries;
+                self.context_pos = idx as isize;
+                if let Some(local_id) = self.match_in_library_id(&track) {
+                    self.play_local_song(local_id, true)
+                } else {
+                    let item = OnlineItem {
+                        id: String::new(),
+                        title: track.title,
+                        artist: track.artist,
+                        channel: String::new(),
+                        duration: track.duration,
+                        url: String::new(),
+                        thumb: String::new(),
+                        cover: track.cover,
+                        query: track.query,
+                    };
+                    self.start_online_playback(item)
+                }
             }
             Message::PlayFromList(entries, pos) => {
                 self.popup = ActivePopup::None;
@@ -1244,47 +1471,6 @@ impl PuquichuApp {
                     query: res.title,
                 };
                 self.start_online_playback(item)
-            }
-            Message::PlayChartTrack(track, list, idx) => {
-                // Congelar el ranking como contexto de reproducción
-                let entries: Vec<PlayEntry> = list
-                    .iter()
-                    .map(|t| {
-                        if let Some(local) = self.match_in_library(t) {
-                            PlayEntry::Local(local.id)
-                        } else {
-                            PlayEntry::Online(OnlineItem {
-                                id: String::new(),
-                                title: t.title.clone(),
-                                artist: t.artist.clone(),
-                                channel: String::new(),
-                                duration: t.duration,
-                                url: String::new(),
-                                thumb: String::new(),
-                                cover: t.cover.clone(),
-                                query: t.query.clone(),
-                            })
-                        }
-                    })
-                    .collect();
-                self.context = entries;
-                self.context_pos = idx as isize;
-                if let Some(local) = self.match_in_library(&track) {
-                    self.play_local_song(local.id, true)
-                } else {
-                    let item = OnlineItem {
-                        id: String::new(),
-                        title: track.title,
-                        artist: track.artist,
-                        channel: String::new(),
-                        duration: track.duration,
-                        url: String::new(),
-                        thumb: String::new(),
-                        cover: track.cover,
-                        query: track.query,
-                    };
-                    self.start_online_playback(item)
-                }
             }
             Message::OnlineResolved(token, res) => {
                 if token != self.play_token {
@@ -1320,6 +1506,7 @@ impl PuquichuApp {
                             item.duration,
                         );
                         let dur_ms = (item.duration.max(0) as u64) * 1000;
+                        self.current_stream_url = Some(stream_url.clone());
                         self.player.load(stream_url, 0, true, dur_ms);
                         self.media_loaded = true;
                         self.resume_ms = 0;
@@ -1357,6 +1544,17 @@ impl PuquichuApp {
                             let s = cur.clone();
                             let resume = self.resume_ms;
                             return self.start_local_playback(s, resume);
+                        }
+                        if let Some(ref url) = self.current_stream_url {
+                            let dur = self.duration_ms;
+                            let resume = self.resume_ms;
+                            self.player.load(url.clone(), resume, true, dur);
+                            self.media_loaded = true;
+                            self.resume_ms = 0;
+                            self.position_ms = resume;
+                            self.last_status = "Playing".to_string();
+                            self.sync_platform_media("Playing");
+                            return Task::none();
                         }
                     }
                     return Task::none();
@@ -1417,6 +1615,9 @@ impl PuquichuApp {
                     self.player.set_mute(false);
                 }
                 self.settings.default_volume = v;
+                Task::none()
+            }
+            Message::VolumeReleased => {
                 let _ = self.settings.save();
                 self.sync_platform_media(&self.last_status);
                 Task::none()
@@ -1512,20 +1713,25 @@ impl PuquichuApp {
             // Biblioteca
             Message::LibFilterChanged(s) => {
                 self.lib_filter = s;
+                self.rebuild_library_cache();
                 Task::none()
             }
             Message::LibSortChanged(m) => {
                 self.lib_sort = m;
+                self.rebuild_library_cache();
                 Task::none()
             }
             Message::PlayCurrentList(shuffle) => {
-                let list = self.filtered_library();
-                if list.is_empty() {
+                if self.cached_library.is_empty() {
                     return Task::none();
                 }
                 self.settings.shuffle = shuffle;
                 let _ = self.settings.save();
-                let entries: Vec<PlayEntry> = list.iter().map(|s| PlayEntry::Local(s.id)).collect();
+                let entries: Vec<PlayEntry> = self
+                    .cached_library
+                    .iter()
+                    .map(|s| PlayEntry::Local(s.id))
+                    .collect();
                 let start = if shuffle {
                     use rand::Rng;
                     rand::thread_rng().gen_range(0..entries.len())
@@ -1569,8 +1775,7 @@ impl PuquichuApp {
                 let id = cur.id;
                 let title = cur.title.clone();
                 let artist = cur.artist.clone();
-                // Si la canción actual está abierta en Windows, pausamos y recargamos solo si se movió
-                match db::update_song_info(id, &title, &artist, &new_genre, &self.settings) {
+                match self.update_song_with_safe_move(id, &title, &artist, &new_genre) {
                     Ok(updated) => {
                         self.current_song = Some(updated);
                         self.refresh_songs();
@@ -1654,13 +1859,12 @@ impl PuquichuApp {
                     let t = title.trim();
                     let a = artist.trim();
                     if !t.is_empty() {
-                        match db::update_song_info(
-                            song_id,
-                            t,
-                            if a.is_empty() { "Artista desconocido" } else { a },
-                            &genre,
-                            &self.settings,
-                        ) {
+                        let artist_clean = if a.is_empty() {
+                            "Artista desconocido"
+                        } else {
+                            a
+                        };
+                        match self.update_song_with_safe_move(song_id, t, artist_clean, &genre) {
                             Ok(_) => {
                                 self.refresh_songs();
                                 self.show_toast("Información guardada");
@@ -1724,6 +1928,7 @@ impl PuquichuApp {
             Message::OpenArtistInLibrary(artist) => {
                 self.lib_filter = artist;
                 self.selected_genre = "Todos".to_string();
+                self.rebuild_library_cache();
                 self.page = Page::Library;
                 Task::none()
             }
@@ -1827,12 +2032,26 @@ impl PuquichuApp {
             Message::TogglePopup(p) => {
                 if self.popup == p {
                     self.popup = ActivePopup::None;
+                    Task::none()
                 } else {
-                    if p == ActivePopup::AudioOutput {
-                        self.output_devices = AudioEngine::list_output_devices();
-                    }
+                    let load_devices = p == ActivePopup::AudioOutput;
                     self.popup = p;
+                    if load_devices {
+                        Task::perform(
+                            async {
+                                tokio::task::spawn_blocking(AudioEngine::list_output_devices)
+                                    .await
+                                    .unwrap_or_default()
+                            },
+                            Message::AudioDevicesLoaded,
+                        )
+                    } else {
+                        Task::none()
+                    }
                 }
+            }
+            Message::AudioDevicesLoaded(devs) => {
+                self.output_devices = devs;
                 Task::none()
             }
             Message::ClosePopup => {
@@ -1944,7 +2163,21 @@ impl PuquichuApp {
                 Task::none()
             }
             Message::TriggerReorganize => {
-                match db::organize_and_classify_all_songs(&self.settings) {
+                let settings = self.settings.clone();
+                self.show_toast("Ordenando biblioteca…");
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            db::organize_and_classify_all_songs(&settings)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    Message::ReorganizeFinished,
+                )
+            }
+            Message::ReorganizeFinished(res) => {
+                match res {
                     Ok(moved) => {
                         self.refresh_songs();
                         self.dialog = ActiveDialog::Message {
@@ -1977,25 +2210,40 @@ impl PuquichuApp {
             ),
             Message::ImportFolderChosen(opt) => {
                 if let Some(folder) = opt {
-                    match db::import_folder(Path::new(&folder), &self.settings) {
-                        Ok(imported) => {
-                            self.refresh_songs();
-                            self.dialog = ActiveDialog::Message {
-                                title: "Importación completada".to_string(),
-                                body: format!(
-                                    "Se importaron y clasificaron {}.",
-                                    plural(imported, "canción nueva", "canciones nuevas")
-                                ),
-                                is_error: false,
-                            };
-                        }
-                        Err(e) => {
-                            self.dialog = ActiveDialog::Message {
-                                title: "Error al importar".to_string(),
-                                body: e,
-                                is_error: true,
-                            };
-                        }
+                    let settings = self.settings.clone();
+                    self.show_toast("Importando música…");
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                db::import_folder(Path::new(&folder), &settings)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))
+                        },
+                        Message::ImportFinished,
+                    );
+                }
+                Task::none()
+            }
+            Message::ImportFinished(res) => {
+                match res {
+                    Ok(imported) => {
+                        self.refresh_songs();
+                        self.dialog = ActiveDialog::Message {
+                            title: "Importación completada".to_string(),
+                            body: format!(
+                                "Se importaron y clasificaron {}.",
+                                plural(imported, "canción nueva", "canciones nuevas")
+                            ),
+                            is_error: false,
+                        };
+                    }
+                    Err(e) => {
+                        self.dialog = ActiveDialog::Message {
+                            title: "Error al importar".to_string(),
+                            body: e,
+                            is_error: true,
+                        };
                     }
                 }
                 Task::none()
@@ -2041,8 +2289,16 @@ impl PuquichuApp {
                 }
                 Task::none()
             }
-            Message::CheckMissingFiles => {
-                match db::find_missing_files() {
+            Message::CheckMissingFiles => Task::perform(
+                async {
+                    tokio::task::spawn_blocking(db::find_missing_files)
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                },
+                Message::MissingFilesChecked,
+            ),
+            Message::MissingFilesChecked(res) => {
+                match res {
                     Ok(missing) if missing.is_empty() => {
                         self.dialog = ActiveDialog::Message {
                             title: "Todo en orden".to_string(),

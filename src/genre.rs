@@ -245,7 +245,7 @@ pub fn genre_folder(genre: &str) -> String {
 pub fn remove_empty_dirs(base: &Path) {
     let mut dirs = Vec::new();
     collect_dirs(base, base, &mut dirs);
-    dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+    dirs.sort_by_key(|a| std::cmp::Reverse(a.components().count()));
     for d in dirs {
         let _ = fs::remove_dir(d);
     }

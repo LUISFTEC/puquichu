@@ -8,13 +8,12 @@ use crate::services::ytdlp::YtResult;
 use crate::ui::artwork::{artwork_box, dominant_color, wide_thumb_box};
 use crate::ui::icons::{icon_svg, Icon};
 use crate::ui::theme;
-use crate::ui::{section_header, truncate_str, Message, PlayEntry, PuquichuApp};
+use crate::ui::{section_header, truncate_str, Message, PuquichuApp};
 use chrono::{Local, Timelike};
 use iced::widget::{
     button, column, container, mouse_area, pick_list, row, scrollable, text, text_input, Space,
 };
 use iced::{Alignment, Color, Element, Length};
-use std::collections::HashMap;
 
 pub fn view(app: &PuquichuApp) -> Element<'_, Message> {
     let p = app.palette();
@@ -131,11 +130,8 @@ pub fn view(app: &PuquichuApp) -> Element<'_, Message> {
     // Tarjeta Hero 'Sonando ahora'
     content = content.push(view_hero_card(app));
 
-    // Escuchado recientemente (carrusel horizontal)
-    let mut recent: Vec<&Song> = app.all_songs.iter().collect();
-    recent.sort_by(|a, b| b.last_played.cmp(&a.last_played));
-    recent.truncate(14);
-    let recent_entries: Vec<PlayEntry> = recent.iter().map(|s| PlayEntry::Local(s.id)).collect();
+    // Escuchado recientemente (carrusel horizontal precalculado -> 0 ordenamientos/clones por frame)
+    let recent = &app.cached_recent_songs;
 
     content = content.push(section_header(
         p,
@@ -155,11 +151,7 @@ pub fn view(app: &PuquichuApp) -> Element<'_, Message> {
     } else {
         let mut cards_row = row![].spacing(8);
         for (idx, s) in recent.iter().enumerate() {
-            cards_row = cards_row.push(song_card(
-                app,
-                s,
-                Message::PlayFromList(recent_entries.clone(), idx),
-            ));
+            cards_row = cards_row.push(song_card(app, s, Message::PlayRecentIndex(idx)));
         }
         content = content.push(
             scrollable(cards_row)
@@ -171,7 +163,7 @@ pub fn view(app: &PuquichuApp) -> Element<'_, Message> {
         );
     }
 
-    // Grilla de géneros (5 columnas)
+    // Grilla de géneros (5 columnas, conteos cacheados)
     content = content.push(section_header(
         p,
         "Tus géneros",
@@ -181,16 +173,11 @@ pub fn view(app: &PuquichuApp) -> Element<'_, Message> {
         )),
     ));
 
-    let mut counts: HashMap<&str, usize> = HashMap::new();
-    for s in &app.all_songs {
-        *counts.entry(s.genre.as_str()).or_insert(0) += 1;
-    }
-
     let mut grid = column![].spacing(12).width(Length::Fill);
     for chunk in GENRES_LIST.chunks(5) {
         let mut r = row![].spacing(12).width(Length::Fill);
         for &g in chunk {
-            let count = counts.get(g).copied().unwrap_or(0);
+            let count = app.cached_genre_counts.get(g).copied().unwrap_or(0);
             let (c1, c2) = genre_colors(g);
             let tile = button(
                 column![

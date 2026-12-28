@@ -61,7 +61,7 @@ impl AudioSource {
 
     pub fn position_ms(&self) -> Option<u64> {
         match self {
-            Self::Local(s) => Some(s.position_ms),
+            Self::Local(s) => s.time_base.map(|_| s.position_ms),
             Self::Ffmpeg(_) => None,
         }
     }
@@ -389,8 +389,8 @@ impl FfmpegSource {
             return Ok(false);
         }
         out.reserve(aligned / 4);
-        for chunk in self.byte_buf[..aligned].chunks_exact(4) {
-            out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for &chunk in self.byte_buf[..aligned].as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes(chunk));
         }
         Ok(true)
     }

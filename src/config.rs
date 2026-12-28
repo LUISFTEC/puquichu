@@ -45,15 +45,11 @@ fn find_portable_root() -> Option<PathBuf> {
             }
         }
     }
-    for dir in candidates {
-        if dir.join("puquichu.db").exists()
+    candidates.into_iter().find(|dir| {
+        dir.join("puquichu.db").exists()
             || dir.join("spotify_local.db").exists()
             || dir.join("settings.json").exists()
-        {
-            return Some(dir);
-        }
-    }
-    None
+    })
 }
 
 fn find_assets_dir(portable_root: Option<&Path>) -> PathBuf {
@@ -352,7 +348,15 @@ impl Settings {
         if let Some(parent) = p.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        fs::write(p, json).map_err(|e| e.to_string())
+        // Escritura atómica (.tmp -> rename) para evitar corrupción si el equipo se apaga
+        let tmp = p.with_extension("json.tmp");
+        fs::write(&tmp, &json).map_err(|e| e.to_string())?;
+        if fs::rename(&tmp, p).is_err() {
+            // Respaldo en Windows si el destino no pudo reemplazarse directamente
+            let _ = fs::remove_file(&tmp);
+            fs::write(p, json).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 }
 

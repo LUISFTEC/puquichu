@@ -229,6 +229,7 @@ pub fn view(app: &PuquichuApp) -> Element<'_, Message> {
         .style(theme::player_icon_btn(p))
         .on_press(Message::ToggleMute),
         slider(0.0..=100.0, vol as f32, Message::VolumeChanged)
+            .on_release(Message::VolumeReleased)
             .width(Length::Fixed(108.0))
             .style(theme::slider_style(p, true)),
         container(text(format!("{vol}%")).size(11).color(p.muted))

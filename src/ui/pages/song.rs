@@ -7,7 +7,7 @@ use crate::ui::icons::{icon_svg, Icon};
 use crate::ui::pages::explore::chart_card;
 use crate::ui::pages::home::{song_card, yt_result_row};
 use crate::ui::theme;
-use crate::ui::{truncate_str, Message, PlayEntry, PuquichuApp};
+use crate::ui::{truncate_str, Message, PuquichuApp};
 use iced::widget::{button, column, container, mouse_area, row, scrollable, text, Space};
 use iced::{Alignment, Color, Element, Length};
 use std::path::Path;
@@ -276,14 +276,9 @@ pub fn view(app: &PuquichuApp) -> Element<'_, Message> {
                 .color(p.dim),
         );
     } else {
-        let entries: Vec<PlayEntry> = app
-            .song_page_artist_local
-            .iter()
-            .map(|s| PlayEntry::Local(s.id))
-            .collect();
         let mut r = row![].spacing(8);
         for (i, o) in app.song_page_artist_local.iter().enumerate() {
-            r = r.push(song_card(app, o, Message::PlayFromList(entries.clone(), i)));
+            r = r.push(song_card(app, o, Message::PlayArtistLocalIndex(i)));
         }
         content = content.push(
             scrollable(r)
@@ -320,7 +315,7 @@ pub fn view(app: &PuquichuApp) -> Element<'_, Message> {
         );
         let mut r = row![].spacing(8);
         for (i, tr) in app.artist_top_tracks.iter().enumerate() {
-            r = r.push(chart_card(app, tr, i + 1, &app.artist_top_tracks, i));
+            r = r.push(chart_card(app, tr, i + 1, "artist_top", i));
         }
         content = content.push(
             scrollable(r)

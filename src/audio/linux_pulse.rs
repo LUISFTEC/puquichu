@@ -55,6 +55,12 @@ impl PulseSink {
         let _ = self.simple.flush();
     }
 
+    pub fn pause(&self) {
+        self.flush();
+    }
+
+    pub fn resume(&self) {}
+
     pub fn drain(&self) {
         let _ = self.simple.drain();
     }

@@ -5,7 +5,7 @@ use crate::genre::{display_title, plural};
 use crate::ui::artwork::artwork_box;
 use crate::ui::icons::{brand_logo, icon_svg, Icon};
 use crate::ui::theme;
-use crate::ui::{divider, truncate_str, Message, Page, PlayEntry, PuquichuApp, FAV_FILTER};
+use crate::ui::{divider, truncate_str, Message, Page, PuquichuApp, FAV_FILTER};
 use iced::widget::{button, column, container, mouse_area, row, scrollable, text, Space};
 use iced::{Alignment, Element, Length};
 
@@ -83,15 +83,7 @@ pub fn view(app: &PuquichuApp) -> Element<'_, Message> {
     .align_y(Alignment::Center)
     .padding([0, 8]);
 
-    let mut top_songs = app.all_songs.clone();
-    top_songs.sort_by(|a, b| {
-        b.play_count
-            .cmp(&a.play_count)
-            .then(b.last_played.cmp(&a.last_played))
-    });
-    top_songs.truncate(10);
-
-    let top_entries: Vec<PlayEntry> = top_songs.iter().map(|s| PlayEntry::Local(s.id)).collect();
+    let top_songs = &app.cached_top_songs;
     let playing_id = app.current_song.as_ref().map(|s| s.id).unwrap_or(-1);
 
     let top_area: Element<'_, Message> = if top_songs.is_empty() {
@@ -147,7 +139,7 @@ pub fn view(app: &PuquichuApp) -> Element<'_, Message> {
                     .width(Length::Fill)
                     .padding([6, 6])
                     .style(theme::row_hover_btn(p, is_playing))
-                    .on_press(Message::PlayFromList(top_entries.clone(), i)),
+                    .on_press(Message::PlayTopIndex(i)),
             );
         }
         scrollable(list_col)

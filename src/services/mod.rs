@@ -6,7 +6,21 @@ pub mod ytdlp;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+/// Agente HTTP compartido (reutiliza conexiones keep-alive y contexto TLS -> menos RAM y más velocidad).
+fn shared_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .max_idle_connections(12)
+            .max_idle_connections_per_host(6)
+            .user_agent("Mozilla/5.0")
+            .build()
+    })
+}
 
 /// Descarga atómica (.part -> destino) solo HTTPS, con límite de tiempo y tamaño.
 pub fn download_file(url: &str, dest: &Path, timeout_secs: u64, max_bytes: usize) -> bool {
@@ -23,12 +37,11 @@ pub fn download_file(url: &str, dest: &Path, timeout_secs: u64, max_bytes: usize
             .unwrap_or_else(|| "dl".to_string())
     ));
 
-    let agent = ureq::AgentBuilder::new()
+    let Ok(resp) = shared_agent()
+        .get(url)
         .timeout(Duration::from_secs(timeout_secs))
-        .user_agent("Mozilla/5.0")
-        .build();
-
-    let Ok(resp) = agent.get(url).call() else {
+        .call()
+    else {
         return false;
     };
 
@@ -73,12 +86,9 @@ pub fn download_file(url: &str, dest: &Path, timeout_secs: u64, max_bytes: usize
 }
 
 pub fn http_get_json(url: &str, timeout_secs: u64) -> Result<serde_json::Value, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(timeout_secs))
-        .user_agent("Mozilla/5.0")
-        .build();
-    let resp = agent
+    let resp = shared_agent()
         .get(url)
+        .timeout(Duration::from_secs(timeout_secs))
         .call()
         .map_err(|e| format!("Error de red: {e}"))?;
     resp.into_json::<serde_json::Value>()

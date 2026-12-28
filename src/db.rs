@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,9 +91,7 @@ pub fn now_sql() -> String {
     Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-pub fn open_db() -> Result<Connection, String> {
-    open_db_at(&paths().db_path)
-}
+static SHARED_DB: OnceLock<Mutex<Connection>> = OnceLock::new();
 
 pub fn open_db_at(path: &Path) -> Result<Connection, String> {
     if let Some(parent) = path.parent() {
@@ -104,17 +103,40 @@ pub fn open_db_at(path: &Path) -> Result<Connection, String> {
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
          PRAGMA temp_store=MEMORY;
-         PRAGMA cache_size=-4000;",
+         PRAGMA cache_size=-1500;",
     );
     Ok(conn)
 }
 
-pub fn init_and_migrate_db() -> Result<(), String> {
-    init_and_migrate_db_at(&paths().db_path)
+fn with_db<T, F>(f: F) -> Result<T, String>
+where
+    F: FnOnce(&mut Connection) -> Result<T, String>,
+{
+    if let Some(m) = SHARED_DB.get() {
+        let mut guard = m
+            .lock()
+            .map_err(|_| "Bloqueo de base de datos envenenado".to_string())?;
+        return f(&mut guard);
+    }
+    let conn = open_db_at(&paths().db_path)?;
+    let m = SHARED_DB.get_or_init(|| Mutex::new(conn));
+    let mut guard = m
+        .lock()
+        .map_err(|_| "Bloqueo de base de datos envenenado".to_string())?;
+    f(&mut guard)
 }
 
+pub fn init_and_migrate_db() -> Result<(), String> {
+    with_db(init_and_migrate_conn)
+}
+
+#[cfg(test)]
 pub fn init_and_migrate_db_at(path: &Path) -> Result<(), String> {
-    let conn = open_db_at(path)?;
+    let mut conn = open_db_at(path)?;
+    init_and_migrate_conn(&mut conn)
+}
+
+fn init_and_migrate_conn(conn: &mut Connection) -> Result<(), String> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS songs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -179,61 +201,66 @@ pub fn init_and_migrate_db_at(path: &Path) -> Result<(), String> {
 }
 
 pub fn get_all_songs() -> Result<Vec<Song>, String> {
-    let conn = open_db()?;
-    let mut stmt = conn
-        .prepare("SELECT * FROM songs ORDER BY play_count DESC, last_played DESC")
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], Song::from_row)
-        .map_err(|e| e.to_string())?;
-    Ok(rows.flatten().collect())
+    with_db(|conn| {
+        let mut stmt = conn
+            .prepare("SELECT * FROM songs ORDER BY play_count DESC, last_played DESC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], Song::from_row)
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    })
 }
 
 pub fn get_song_by_id(id: i64) -> Result<Option<Song>, String> {
-    let conn = open_db()?;
-    conn.query_row("SELECT * FROM songs WHERE id = ?", params![id], Song::from_row)
+    with_db(|conn| {
+        conn.query_row(
+            "SELECT * FROM songs WHERE id = ?",
+            params![id],
+            Song::from_row,
+        )
         .optional()
         .map_err(|e| e.to_string())
+    })
 }
 
 pub fn get_song_by_source_id(source_id: &str) -> Result<Option<Song>, String> {
     if source_id.is_empty() {
         return Ok(None);
     }
-    let conn = open_db()?;
-    conn.query_row(
-        "SELECT * FROM songs WHERE source_id = ? ORDER BY id LIMIT 1",
-        params![source_id],
-        Song::from_row,
-    )
-    .optional()
-    .map_err(|e| e.to_string())
+    with_db(|conn| {
+        conn.query_row(
+            "SELECT * FROM songs WHERE source_id = ? ORDER BY id LIMIT 1",
+            params![source_id],
+            Song::from_row,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    })
 }
 
 pub fn get_artist_songs(artist: &str, exclude_id: i64) -> Result<Vec<Song>, String> {
-    let conn = open_db()?;
-    let mut stmt = conn
-        .prepare("SELECT * FROM songs WHERE LOWER(artist) = LOWER(?) AND id != ? ORDER BY play_count DESC LIMIT 20")
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params![artist, exclude_id], Song::from_row)
-        .map_err(|e| e.to_string())?;
-    Ok(rows.flatten().collect())
+    with_db(|conn| {
+        let mut stmt = conn
+            .prepare("SELECT * FROM songs WHERE LOWER(artist) = LOWER(?) AND id != ? ORDER BY play_count DESC LIMIT 20")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![artist, exclude_id], Song::from_row)
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    })
 }
 
-pub fn search_local_songs(query: &str, limit: usize) -> Vec<Song> {
+pub fn search_songs_in_slice(songs: &[Song], query: &str, limit: usize) -> Vec<Song> {
     let needle = norm_text(query.trim());
     if needle.is_empty() {
         return Vec::new();
     }
-    let Ok(all) = get_all_songs() else {
-        return Vec::new();
-    };
     let mut hits = Vec::new();
-    for s in all {
+    for s in songs {
         let hay = norm_text(&format!("{} {} {}", s.title, s.artist, s.search_term));
         if hay.contains(&needle) && Path::new(&s.file_path).exists() {
-            hits.push(s);
+            hits.push(s.clone());
             if hits.len() >= limit {
                 break;
             }
@@ -243,115 +270,128 @@ pub fn search_local_songs(query: &str, limit: usize) -> Vec<Song> {
 }
 
 pub fn record_play(song_id: i64) -> Result<Option<Song>, String> {
-    let conn = open_db()?;
-    let now = now_sql();
-    conn.execute(
-        "UPDATE songs SET play_count = play_count + 1, last_played = ? WHERE id = ?",
-        params![now, song_id],
-    )
-    .map_err(|e| e.to_string())?;
-    conn.query_row(
-        "SELECT * FROM songs WHERE id = ?",
-        params![song_id],
-        Song::from_row,
-    )
-    .optional()
-    .map_err(|e| e.to_string())
+    with_db(|conn| {
+        let now = now_sql();
+        conn.execute(
+            "UPDATE songs SET play_count = play_count + 1, last_played = ? WHERE id = ?",
+            params![now, song_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT * FROM songs WHERE id = ?",
+            params![song_id],
+            Song::from_row,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    })
 }
 
 pub fn toggle_favorite(song_id: i64) -> Result<bool, String> {
-    let conn = open_db()?;
-    let current: i64 = conn
-        .query_row(
-            "SELECT COALESCE(favorite, 0) FROM songs WHERE id = ?",
-            params![song_id],
-            |r| r.get(0),
+    with_db(|conn| {
+        let current: i64 = conn
+            .query_row(
+                "SELECT COALESCE(favorite, 0) FROM songs WHERE id = ?",
+                params![song_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let next = current == 0;
+        conn.execute(
+            "UPDATE songs SET favorite = ? WHERE id = ?",
+            params![if next { 1 } else { 0 }, song_id],
         )
         .map_err(|e| e.to_string())?;
-    let next = current == 0;
-    conn.execute(
-        "UPDATE songs SET favorite = ? WHERE id = ?",
-        params![if next { 1 } else { 0 }, song_id],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(next)
+        Ok(next)
+    })
 }
 
 pub fn update_duration(song_id: i64, duration_sec: i64) -> Result<(), String> {
     if duration_sec <= 0 {
         return Ok(());
     }
-    let conn = open_db()?;
-    conn.execute(
-        "UPDATE songs SET duration = ? WHERE id = ? AND (duration IS NULL OR duration <= 0)",
-        params![duration_sec, song_id],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    with_db(|conn| {
+        conn.execute(
+            "UPDATE songs SET duration = ? WHERE id = ? AND (duration IS NULL OR duration <= 0)",
+            params![duration_sec, song_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })
 }
 
-pub fn upsert_downloaded_song(
-    title: &str,
-    artist: &str,
-    genre: &str,
-    search_term: &str,
-    file_path: &str,
-    thumbnail_path: &str,
-    duration: i64,
-    source_id: &str,
-    favorite: bool,
-) -> Result<(Song, bool), String> {
-    let conn = open_db()?;
-    let now = now_sql();
-    let existing: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM songs WHERE file_path = ?",
-            params![file_path],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
+pub struct DownloadedSongInput<'a> {
+    pub title: &'a str,
+    pub artist: &'a str,
+    pub genre: &'a str,
+    pub search_term: &'a str,
+    pub file_path: &'a str,
+    pub thumbnail_path: &'a str,
+    pub duration: i64,
+    pub source_id: &'a str,
+    pub favorite: bool,
+}
 
-    if let Some(id) = existing {
-        conn.execute(
-            "UPDATE songs
-             SET play_count = play_count + 1, last_played = ?, genre = ?, artist = ?, source_id = ?,
-                 favorite = CASE WHEN ? = 1 THEN 1 ELSE favorite END
-             WHERE id = ?",
-            params![now, genre, artist, source_id, if favorite { 1 } else { 0 }, id],
-        )
-        .map_err(|e| e.to_string())?;
-        let song = conn
-            .query_row("SELECT * FROM songs WHERE id = ?", params![id], Song::from_row)
+pub fn upsert_downloaded_song(input: &DownloadedSongInput<'_>) -> Result<(Song, bool), String> {
+    with_db(|conn| {
+        let now = now_sql();
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM songs WHERE file_path = ?",
+                params![input.file_path],
+                |r| r.get(0),
+            )
+            .optional()
             .map_err(|e| e.to_string())?;
-        Ok((song, false))
-    } else {
-        conn.execute(
-            "INSERT INTO songs
-             (title, artist, genre, search_term, file_path, thumbnail_path, duration,
-              play_count, last_played, favorite, source_id, added_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
-            params![
-                title,
-                artist,
-                genre,
-                search_term,
-                file_path,
-                thumbnail_path,
-                duration,
-                now,
-                if favorite { 1 } else { 0 },
-                source_id,
-                now
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-        let id = conn.last_insert_rowid();
-        let song = conn
-            .query_row("SELECT * FROM songs WHERE id = ?", params![id], Song::from_row)
+
+        if let Some(id) = existing {
+            conn.execute(
+                "UPDATE songs
+                 SET play_count = play_count + 1, last_played = ?, genre = ?, artist = ?, source_id = ?,
+                     favorite = CASE WHEN ? = 1 THEN 1 ELSE favorite END
+                 WHERE id = ?",
+                params![
+                    now,
+                    input.genre,
+                    input.artist,
+                    input.source_id,
+                    if input.favorite { 1 } else { 0 },
+                    id
+                ],
+            )
             .map_err(|e| e.to_string())?;
-        Ok((song, true))
-    }
+            let song = conn
+                .query_row("SELECT * FROM songs WHERE id = ?", params![id], Song::from_row)
+                .map_err(|e| e.to_string())?;
+            Ok((song, false))
+        } else {
+            conn.execute(
+                "INSERT INTO songs
+                 (title, artist, genre, search_term, file_path, thumbnail_path, duration,
+                  play_count, last_played, favorite, source_id, added_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
+                params![
+                    input.title,
+                    input.artist,
+                    input.genre,
+                    input.search_term,
+                    input.file_path,
+                    input.thumbnail_path,
+                    input.duration,
+                    now,
+                    if input.favorite { 1 } else { 0 },
+                    input.source_id,
+                    now
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            let id = conn.last_insert_rowid();
+            let song = conn
+                .query_row("SELECT * FROM songs WHERE id = ?", params![id], Song::from_row)
+                .map_err(|e| e.to_string())?;
+            Ok((song, true))
+        }
+    })
 }
 
 pub fn update_song_info(
@@ -376,27 +416,30 @@ pub fn update_song_info(
         }
     }
 
-    let conn = open_db()?;
-    conn.execute(
-        "UPDATE songs SET title = ?, artist = ?, genre = ?, file_path = ? WHERE id = ?",
-        params![
-            title,
-            artist,
-            new_genre,
-            new_path.to_string_lossy().to_string(),
-            song_id
-        ],
-    )
-    .map_err(|e| e.to_string())?;
-    conn.query_row("SELECT * FROM songs WHERE id = ?", params![song_id], Song::from_row)
-        .map_err(|e| e.to_string())
+    with_db(|conn| {
+        conn.execute(
+            "UPDATE songs SET title = ?, artist = ?, genre = ?, file_path = ? WHERE id = ?",
+            params![
+                title,
+                artist,
+                new_genre,
+                new_path.to_string_lossy().to_string(),
+                song_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.query_row("SELECT * FROM songs WHERE id = ?", params![song_id], Song::from_row)
+            .map_err(|e| e.to_string())
+    })
 }
 
 pub fn delete_song(song_id: i64, delete_file: bool, download_dir: &str) -> Result<(), String> {
     let song = get_song_by_id(song_id)?;
-    let conn = open_db()?;
-    conn.execute("DELETE FROM songs WHERE id = ?", params![song_id])
-        .map_err(|e| e.to_string())?;
+    with_db(|conn| {
+        conn.execute("DELETE FROM songs WHERE id = ?", params![song_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })?;
     if delete_file {
         if let Some(s) = song {
             let p = Path::new(&s.file_path);
@@ -419,13 +462,14 @@ pub fn find_missing_files() -> Result<Vec<(i64, String, String)>, String> {
 }
 
 pub fn delete_songs_by_ids(ids: &[i64]) -> Result<(), String> {
-    let mut conn = open_db()?;
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-    for id in ids {
-        tx.execute("DELETE FROM songs WHERE id = ?", params![id])
-            .map_err(|e| e.to_string())?;
-    }
-    tx.commit().map_err(|e| e.to_string())
+    with_db(|conn| {
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for id in ids {
+            tx.execute("DELETE FROM songs WHERE id = ?", params![id])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    })
 }
 
 pub fn organize_and_classify_all_songs(settings: &Settings) -> Result<usize, String> {
@@ -434,7 +478,7 @@ pub fn organize_and_classify_all_songs(settings: &Settings) -> Result<usize, Str
     let mut moved_count = 0usize;
 
     let songs = get_all_songs()?;
-    let conn = open_db()?;
+    let mut updates: Vec<(i64, String, String, String)> = Vec::new();
 
     for row in songs {
         let mut artist = if row.artist.is_empty() {
@@ -487,12 +531,22 @@ pub fn organize_and_classify_all_songs(settings: &Settings) -> Result<usize, Str
 
         let new_path_s = new_path.to_string_lossy().to_string();
         if artist != row.artist || genre != row.genre || new_path_s != row.file_path {
-            conn.execute(
-                "UPDATE songs SET artist = ?, genre = ?, file_path = ? WHERE id = ?",
-                params![artist, genre, new_path_s, row.id],
-            )
-            .map_err(|e| e.to_string())?;
+            updates.push((row.id, artist, genre, new_path_s));
         }
+    }
+
+    if !updates.is_empty() {
+        with_db(|conn| {
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            for (id, artist, genre, path) in updates {
+                tx.execute(
+                    "UPDATE songs SET artist = ?, genre = ?, file_path = ? WHERE id = ?",
+                    params![artist, genre, path, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            tx.commit().map_err(|e| e.to_string())
+        })?;
     }
 
     if moved_count > 0 {
@@ -505,9 +559,13 @@ pub fn move_file(from: &Path, to: &Path) -> Result<(), String> {
     if fs::rename(from, to).is_ok() {
         return Ok(());
     }
-    // Cross-device fallback (p. ej. disco externo / partición distinta)
+    // Cross-device fallback (p. ej. disco externo / partición distinta).
+    // Si el archivo origen no se puede borrar (p. ej. bloqueado en Windows), limpiar la copia para evitar duplicados.
     fs::copy(from, to).map_err(|e| e.to_string())?;
-    let _ = fs::remove_file(from);
+    if let Err(e) = fs::remove_file(from) {
+        let _ = fs::remove_file(to);
+        return Err(format!("Archivo en uso, no se pudo mover: {e}"));
+    }
     Ok(())
 }
 
@@ -517,9 +575,8 @@ pub fn import_folder(folder: &Path, settings: &Settings) -> Result<usize, String
     walk_audio_files(folder, EXTS, &mut files);
 
     let now = now_sql();
-    let mut imported = 0usize;
-    {
-        let mut conn = open_db()?;
+    let imported = with_db(|conn| {
+        let mut count = 0usize;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         for p in files {
             let p_str = p.to_string_lossy().to_string();
@@ -546,10 +603,11 @@ pub fn import_folder(folder: &Path, settings: &Settings) -> Result<usize, String
                 params![title, artist, genre, title, p_str, now, now],
             )
             .map_err(|e| e.to_string())?;
-            imported += 1;
+            count += 1;
         }
         tx.commit().map_err(|e| e.to_string())?;
-    }
+        Ok(count)
+    })?;
     let _ = organize_and_classify_all_songs(settings);
     Ok(imported)
 }
@@ -583,5 +641,24 @@ mod tests {
             let songs: Vec<Song> = stmt.query_map([], Song::from_row).unwrap().flatten().collect();
             assert!(!songs.is_empty(), "existing puquichu.db should have songs");
         }
+    }
+
+    #[test]
+    fn test_init_and_migrate_fresh_db() {
+        let tmp = std::env::temp_dir().join(format!(
+            "puquichu_test_db_{}.db",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+        init_and_migrate_db_at(&tmp).expect("migrate fresh db");
+        let conn = open_db_at(&tmp).expect("reopen fresh db");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM songs", [], |r| r.get(0))
+            .expect("count songs");
+        assert_eq!(count, 0);
+        drop(conn);
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = fs::remove_file(tmp.with_extension("db-shm"));
     }
 }

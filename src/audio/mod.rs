@@ -16,7 +16,6 @@ use crate::audio::decoder::AudioSource;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 
 pub const OUTPUT_SAMPLE_RATE: u32 = 48_000;
 pub const OUTPUT_CHANNELS: usize = 2;
@@ -260,14 +259,13 @@ fn audio_worker(rx: mpsc::Receiver<AudioCmd>, state: Arc<SharedState>) {
     let mut base_pos_ms: u64 = 0;
 
     loop {
-        // Procesar todos los comandos pendientes (si estamos pausados, bloqueamos sin gastar CPU)
+        // Procesar comandos pendientes. En pausa/detenido bloqueamos con rx.recv() -> 0% CPU y 0 wakeups.
         let cmd_opt = if playing && source.is_some() {
             rx.try_recv().ok()
         } else {
-            match rx.recv_timeout(Duration::from_millis(40)) {
+            match rx.recv() {
                 Ok(c) => Some(c),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(_) => break,
             }
         };
 
@@ -288,13 +286,15 @@ fn audio_worker(rx: mpsc::Receiver<AudioCmd>, state: Arc<SharedState>) {
                     playing = false;
                     state.playing.store(false, Ordering::SeqCst);
                     if let Some(ref s) = sink {
-                        s.flush();
+                        s.pause();
                     }
                     continue;
                 }
                 AudioCmd::Play => {
                     if source.is_some() {
-                        if sink.is_none() {
+                        if let Some(ref s) = sink {
+                            s.resume();
+                        } else {
                             match open_sink(&device_id) {
                                 Ok(s) => sink = Some(s),
                                 Err(e) => {
@@ -305,11 +305,13 @@ fn audio_worker(rx: mpsc::Receiver<AudioCmd>, state: Arc<SharedState>) {
                                         } else {
                                             set_error(&state, e);
                                             playing = false;
+                                            state.playing.store(false, Ordering::SeqCst);
                                             continue;
                                         }
                                     } else {
                                         set_error(&state, e);
                                         playing = false;
+                                        state.playing.store(false, Ordering::SeqCst);
                                         continue;
                                     }
                                 }
@@ -317,6 +319,10 @@ fn audio_worker(rx: mpsc::Receiver<AudioCmd>, state: Arc<SharedState>) {
                         }
                         playing = true;
                         state.playing.store(true, Ordering::SeqCst);
+                    } else {
+                        playing = false;
+                        state.playing.store(false, Ordering::SeqCst);
+                        state.has_media.store(false, Ordering::SeqCst);
                     }
                     continue;
                 }
@@ -378,7 +384,9 @@ fn audio_worker(rx: mpsc::Receiver<AudioCmd>, state: Arc<SharedState>) {
                             state.position_ms.store(start_ms, Ordering::SeqCst);
                             source = Some(src);
                             if autoplay {
-                                if sink.is_none() {
+                                if let Some(ref s) = sink {
+                                    s.resume();
+                                } else {
                                     sink = open_sink(&device_id)
                                         .or_else(|_| open_sink(""))
                                         .ok();
@@ -477,16 +485,22 @@ fn audio_worker(rx: mpsc::Receiver<AudioCmd>, state: Arc<SharedState>) {
                 // Fin natural de la canción
                 if let Some(ref s) = sink {
                     s.drain();
+                    s.pause();
                 }
                 playing = false;
                 source = None;
                 state.playing.store(false, Ordering::SeqCst);
+                state.has_media.store(false, Ordering::SeqCst);
                 state.ended.store(true, Ordering::SeqCst);
             }
             Err(e) => {
+                if let Some(ref s) = sink {
+                    s.pause();
+                }
                 playing = false;
                 source = None;
                 state.playing.store(false, Ordering::SeqCst);
+                state.has_media.store(false, Ordering::SeqCst);
                 set_error(&state, e);
             }
         }

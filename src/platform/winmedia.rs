@@ -2,6 +2,7 @@
 
 use crate::platform::MediaCommand;
 use std::sync::mpsc;
+use tokio::sync::broadcast;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
     VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP,
@@ -17,7 +18,7 @@ pub fn set_app_user_model_id() {
     }
 }
 
-pub fn spawn_win_media_keys(cmd_tx: mpsc::Sender<MediaCommand>) -> bool {
+pub fn spawn_win_media_keys(cmd_tx: broadcast::Sender<MediaCommand>) -> bool {
     let (ready_tx, ready_rx) = mpsc::channel::<bool>();
     let _ = std::thread::Builder::new()
         .name("puquichu-winmedia".to_string())

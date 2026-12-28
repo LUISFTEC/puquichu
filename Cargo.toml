@@ -12,14 +12,13 @@ iced = { version = "0.13.1", default-features = false, features = [
     "tiny-skia",
     "tokio",
     "image",
-    "canvas",
     "svg",
     "advanced",
     "fira-sans",
 ] }
 
 # Runtime asíncrono ligero para red, yt-dlp, audio y temporizadores
-tokio = { version = "1", features = ["rt-multi-thread", "time", "process", "sync", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
 
 # Base de datos SQLite compatible 100% con puquichu.db
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
@@ -74,4 +73,5 @@ winresource = "0.1"
 [profile.release]
 opt-level = 3
 lto = "thin"
+codegen-units = 1
 strip = true

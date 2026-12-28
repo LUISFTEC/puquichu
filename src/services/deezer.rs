@@ -130,7 +130,7 @@ pub fn fetch_deezer_chart(kind: &str, force: bool) -> Result<Vec<ChartTrack>, St
     let covers = fetch_covers_parallel(&cover_reqs);
 
     let mut tracks = Vec::with_capacity(data.len());
-    for (t, cover) in data.iter().zip(covers.into_iter()) {
+    for (t, cover) in data.iter().zip(covers) {
         let artist = t
             .get("artist")
             .and_then(|a| a.get("name"))
@@ -241,7 +241,7 @@ pub fn fetch_deezer_artist_top(artist: &str, limit: usize) -> Result<Vec<ChartTr
                 .collect();
             let covers = fetch_covers_parallel(&cover_reqs);
 
-            for (t, cover) in data.iter().zip(covers.into_iter()) {
+            for (t, cover) in data.iter().zip(covers) {
                 let title = t
                     .get("title_short")
                     .and_then(|v| v.as_str())

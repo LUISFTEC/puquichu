@@ -104,7 +104,7 @@ pub struct Palette {
 
 pub const fn hex(s: &str) -> Color {
     let bytes = s.as_bytes();
-    let off = if bytes.len() > 0 && bytes[0] == b'#' { 1 } else { 0 };
+    let off = if !bytes.is_empty() && bytes[0] == b'#' { 1 } else { 0 };
     let r = parse_hex_byte(bytes[off], bytes[off + 1]);
     let g = parse_hex_byte(bytes[off + 2], bytes[off + 3]);
     let b = parse_hex_byte(bytes[off + 4], bytes[off + 5]);
@@ -311,7 +311,6 @@ pub fn toast_box(p: Palette) -> impl Fn(&Theme) -> container::Style {
             offset: Vector::new(0.0, 6.0),
             blur_radius: 18.0,
         },
-        ..Default::default()
     }
 }
 

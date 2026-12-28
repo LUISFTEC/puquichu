@@ -5,7 +5,8 @@ use crate::ui::icons::{icon_svg, Icon};
 use crate::ui::theme;
 use crate::ui::{divider, truncate_str, ActiveDialog, ActivePopup, Message, PuquichuApp};
 use iced::widget::{
-    button, column, container, mouse_area, pick_list, row, scrollable, text, text_input, Space,
+    button, column, container, mouse_area, pick_list, row, scrollable, stack, text, text_input,
+    Space,
 };
 use iced::{Alignment, Element, Length};
 use std::time::Instant;
@@ -267,7 +268,9 @@ pub fn view_popup(app: &PuquichuApp) -> Option<Element<'_, Message>> {
         }
     };
 
-    let aligned = container(card)
+    // Fondo transparente que cierra al pulsar FUERA; la tarjeta absorbe sus propios clics para no cerrarse
+    let backdrop = mouse_area(Space::new(Length::Fill, Length::Fill)).on_press(Message::ClosePopup);
+    let aligned = container(mouse_area(card).on_press(Message::Noop))
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::End)
@@ -280,8 +283,9 @@ pub fn view_popup(app: &PuquichuApp) -> Option<Element<'_, Message>> {
         });
 
     Some(
-        mouse_area(aligned)
-            .on_press(Message::ClosePopup)
+        stack![backdrop, aligned]
+            .width(Length::Fill)
+            .height(Length::Fill)
             .into(),
     )
 }

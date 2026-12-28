@@ -42,6 +42,7 @@ fn main() {
         min_size: Some(Size::new(1020.0, 660.0)),
         decorations: false,
         resizable: true,
+        exit_on_close_request: false,
         icon,
         ..Default::default()
     };
@@ -58,7 +59,13 @@ fn main() {
 
 fn load_window_icon() -> Option<window::Icon> {
     let png = paths().assets_dir.join("puquichu.png");
-    let img = image::open(png).ok()?.to_rgba8();
+    let img = image::ImageReader::open(png)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?
+        .to_rgba8();
     let (w, h) = img.dimensions();
     window::icon::from_rgba(img.into_raw(), w, h).ok()
 }

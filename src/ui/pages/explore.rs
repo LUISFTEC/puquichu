@@ -47,7 +47,7 @@ pub fn view(app: &PuquichuApp) -> Element<'_, Message> {
             } else {
                 let mut cards = row![].spacing(8);
                 for (i, tr) in tracks.iter().enumerate() {
-                    cards = cards.push(chart_card(app, tr, i + 1, tracks, i));
+                    cards = cards.push(chart_card(app, tr, i + 1, kind, i));
                 }
                 content = content.push(
                     scrollable(cards)
@@ -113,11 +113,11 @@ pub fn chart_card<'a>(
     app: &'a PuquichuApp,
     track: &'a ChartTrack,
     rank: usize,
-    all_tracks: &'a [ChartTrack],
+    chart_kind: &'a str,
     idx: usize,
 ) -> Element<'a, Message> {
     let p = app.palette();
-    let in_lib = app.match_in_library(track).is_some();
+    let in_lib = app.match_in_library_id(track).is_some();
 
     let rank_badge = container(
         text(rank.to_string())
@@ -171,10 +171,6 @@ pub fn chart_card<'a>(
     )
     .padding(10)
     .style(theme::card_hover_btn(p))
-    .on_press(Message::PlayChartTrack(
-        track.clone(),
-        all_tracks.to_vec(),
-        idx,
-    ))
+    .on_press(Message::PlayChartIndex(chart_kind.to_string(), idx))
     .into()
 }

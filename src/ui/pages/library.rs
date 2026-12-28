@@ -6,7 +6,7 @@ use crate::genre::{
 use crate::ui::artwork::artwork_box;
 use crate::ui::icons::{icon_svg, Icon};
 use crate::ui::theme;
-use crate::ui::{divider, truncate_str, Message, PlayEntry, PuquichuApp, SortMode, FAV_FILTER};
+use crate::ui::{divider, truncate_str, Message, PuquichuApp, SortMode, FAV_FILTER};
 use iced::widget::{
     button, column, container, pick_list, row, scrollable, text, text_input, Space,
 };
@@ -14,7 +14,7 @@ use iced::{Alignment, Element, Length};
 
 pub fn view(app: &PuquichuApp) -> Element<'_, Message> {
     let p = app.palette();
-    let list = app.filtered_library();
+    let list = &app.cached_library;
     let is_fav = app.selected_genre == FAV_FILTER;
     let heading = if is_fav {
         "Favoritas".to_string()
@@ -135,7 +135,6 @@ pub fn view(app: &PuquichuApp) -> Element<'_, Message> {
     .align_y(Alignment::Center);
 
     let playing_id = app.current_song.as_ref().map(|s| s.id).unwrap_or(-1);
-    let entries: Vec<PlayEntry> = list.iter().map(|s| PlayEntry::Local(s.id)).collect();
 
     let table_body: Element<'_, Message> = if list.is_empty() {
         container(
@@ -215,7 +214,7 @@ pub fn view(app: &PuquichuApp) -> Element<'_, Message> {
             .width(Length::Fill)
             .padding([6, 6])
             .style(theme::row_hover_btn(p, is_playing))
-            .on_press(Message::PlayFromList(entries.clone(), i));
+            .on_press(Message::PlayLibraryIndex(i));
 
             let fav_btn = button(
                 container(icon_svg(
