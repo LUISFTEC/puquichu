@@ -22,22 +22,17 @@ packaging/linux/build-deb.sh
 
 ---
 
-## Estado actual (versión 1.3.0)
+## Estado actual (versión 2.0.2 — Rust nativo)
 
-- ✅ **Windows (`Puquichu-1.3.0-Setup.exe`)** con Inno Setup, `ffmpeg.exe`/`ffprobe.exe` incluidos, tipografía nativa (`Segoe UI`/`Consolas`), bandeja del sistema y notificaciones Qt, ícono `.ico` multi-resolución y teclas multimedia globales (`winmedia.py`). Armado y probado en limpio en `windows-latest`.
-- ✅ **Linux (.deb)** publicado en Releases. GitHub Actions (`.github/workflows/instaladores.yml`) arma y prueba ambos instaladores en Ubuntu 22.04, Ubuntu 24.04 y Windows limpios, y los publica al subir una etiqueta `v*`.
+- ✅ **Windows (`Puquichu-2.0.2-Setup.exe`)** con Inno Setup, binario nativo Rust con ícono `.ico` incrustado (`build.rs`), `ffmpeg.exe`/`ffprobe.exe` y `yt-dlp.exe` incluidos, audio WASAPI (`cpal` sin allocaciones en tiempo real y reconexión automática) y teclas multimedia globales (`src/platform/winmedia.rs`). Armado y probado en limpio en `windows-latest`.
+- ✅ **Linux (`puquichu_2.0.2_amd64.deb`)** publicado en Releases (~8 MB). GitHub Actions (`.github/workflows/instaladores.yml`) arma y prueba ambos instaladores en Ubuntu 22.04, Ubuntu 24.04 y Windows limpios, y los publica al subir una etiqueta `v*`.
+- ✅ **Rendimiento v2.0.2:** 0% CPU en reposo (tick bajo demanda + MPRIS/Win32 reactivos), caché de carátulas LRU acotada a 12 MB con soporte real WebP-como-`.jpg`, SQLite compartido, agente HTTP keep-alive y vistas cacheadas sin clones por frame.
 - ✅ Prueba automática: `PUQUICHU_SMOKE_TEST=1` (arranque + tono WebM/Opus sin internet) o `=red` (además búsqueda y audio en línea).
-- Lecciones del empaquetado (no repetir errores):
-  - **Desde la 1.2 no se usa VLC**: VLC 3 corrige la sincronía audio/video y con Bluetooth descartaba audio y metía ~0,8 s
-    de silencio al empezar/adelantar (medido grabando el monitor del parlante). `player.py` usa QtMultimedia (FFmpeg incluido en PyQt6).
-  - En Linux se fuerza `QT_AUDIO_BACKEND=pulseaudio`: el backend experimental PipeWire de Qt 6.10 marca el flujo con
-    `node.dont-reconnect=true` e impide cambiar de parlante desde el mezclador del sistema (`MOVE_SINK_INPUT`).
-  - No incluir `libpulse*` en el paquete: el cliente de sonido se toma del sistema (dependencia `libpulse0`).
-  - Armar el paquete con un Python que use el OpenSSL del sistema (no Miniconda): si no, choca con el `libcrypto` del sistema.
-  - No cargar otra canción dentro de la señal EndOfMedia de QMediaPlayer (se bloquea): `player.py` la emite diferida.
-  - No incluir `libstdc++` ni `libgcc_s`: en distros más nuevas rompen ffmpeg y otras librerías del sistema.
-  - Los programas externos (ffmpeg, xdg-open…) deben correr sin el `LD_LIBRARY_PATH` del paquete (ya lo hace `core.py`).
-  - Nada de f-strings con comillas iguales anidadas (requieren Python 3.12+; el código debe seguir corriendo en 3.10).
+- Lecciones clave del proyecto (no repetir errores):
+  - En Linux usar salida **PulseAudio/PipeWire** (`libpulse-simple-binding`, dependencia `libpulse0`) para funcionar limpio con Bluetooth y permitir cambiar de parlante desde el mezclador del sistema (`MOVE_SINK_INPUT`).
+  - Forzar `ICED_BACKEND=tiny-skia` evita cargar Mesa/Vulkan/LLVM en RAM (~80-150 MB ahorrados).
+  - Decodificar miniaturas siempre con detección de formato por cabecera (`with_guessed_format()`), ya que YouTube entrega WebP incluso con extensión `.jpg`.
+  - En Windows, liberar el handle de audio antes de mover de carpeta la canción en reproducción para evitar bloqueos o duplicados.
 
 ## Hoja de ruta (acordada con el autor, noviembre 2026)
 

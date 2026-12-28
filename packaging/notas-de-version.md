@@ -33,6 +33,20 @@ Tu música se guarda en **~/Música/Puquichu** y tu biblioteca en **~/.local/sha
 
 ---
 
+## ✨ Novedades de la 2.0.2 (Rendimiento, RAM y estabilidad)
+
+- ⚡ **0% CPU en reposo y UI mucho más rápida**:
+  - El temporizador interno se detiene cuando la música está en pausa o detenida; MPRIS2 (Linux) y las teclas multimedia (Windows) responden de forma reactiva sin polling.
+  - Vistas cacheadas y acciones por índice (sin reclonar listas ni consultar disco en cada frame) para máxima fluidez en **Explorar** y bibliotecas grandes.
+- 🖼️ **Carátulas WebP corregidas y caché acotada a 12 MB**:
+  - Detección automática del formato real de imagen (corrige las carátulas WebP de YouTube guardadas como `.jpg` y recupera el color dominante).
+  - Caché LRU acotada por bytes (12 MB máx.) y redondeo optimizado solo en esquinas.
+- 🔊 **Audio más sólido en Windows y Linux**:
+  - En Windows (WASAPI): callback de audio sin reservas en heap, soporte `F32`/`I16`/`U16`/`I32`, pausa real del stream para ahorrar batería y reconexión automática si se desconectan audífonos Bluetooth/USB.
+  - Corregido el bloqueo del botón Play tras terminar una canción, Repetir en modo solo en línea, movimiento seguro de archivos al cambiar género en Windows y guardado de sesión al cerrar con Alt+F4 o desde el sistema.
+- 🚀 **Más velocidad en disco y red**:
+  - Conexión SQLite compartida, agente HTTP keep-alive reutilizado, escritura atómica de `settings.json`, barra espaciadora operativa en todas las vistas y binario optimizado (`codegen-units = 1`, sin features innecesarias).
+
 ## ✨ Novedades de la 2.0.1
 
 - 🪟 **Ícono nativo de Windows incrustado en `Puquichu.exe`**: ahora aparece el ícono de Puquichu en el Escritorio, el menú Inicio, el Explorador de archivos y la barra de tareas.

@@ -1,8 +1,8 @@
 ; Instalador de Puquichu para Windows (Inno Setup 6)
-; Compilar con: iscc /DAppVersion=2.0.1 packaging\windows\puquichu.iss
+; Compilar con: iscc /DAppVersion=2.0.2 packaging\windows\puquichu.iss
 
 #ifndef AppVersion
-  #define AppVersion "2.0.1"
+  #define AppVersion "2.0.2"
 #endif
 
 #ifndef SourceDir
